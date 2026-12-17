@@ -32,12 +32,10 @@ def click_iterate_execution_options(f):
             case_sensitive=False,
         ),
         show_default=True,
-        help="Combination strategy for skeleton slots. "
-        "Each slot specifies a group number; only substituents belonging to "
-        "that group are candidates for the slot. "
-        "Each position includes a 'None' (keep original) option. "
-        "'independent' (default): each slot is expanded separately. "
-        "'global': all slots combined via single Cartesian product.",
+        help="Combination strategy for per-atom skeleton groups. "
+        "'independent' (default): expand each group separately, then deduplicate. "
+        "'global': pool candidates across each atom's groups, then combine "
+        "all atoms. Each atom can receive zero through max_attachments attachments.",
     )
     @click.option(
         "-d",
@@ -70,7 +68,7 @@ def click_iterate_combination_options(f):
         "--max-substituted-sites",
         default=None,
         type=click.IntRange(min=0),
-        help="Maximum number of substituted skeleton attachment sites per "
+        help="Maximum number of attachments (two on one atom count as two) per "
         "combination. Unset or 0 means unlimited.",
     )
     @functools.wraps(f)

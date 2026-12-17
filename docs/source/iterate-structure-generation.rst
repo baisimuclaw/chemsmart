@@ -45,233 +45,144 @@ provided.
  Configuration File
 ********************
 
-The ``-f`` file is a YAML manifest containing molecule paths and attachment rules. Relative molecule paths are resolved
-relative to the YAML file, not the directory from which the command is run. For supported molecule file formats, see
-:doc:`Molecule Input Formats <molecule-input-formats>`.
-
-The following example allows ``Me`` and ``OH`` to be placed at either of two sites on one skeleton:
+All atom indices refer to the original input molecule and are 1-based. Relative paths are resolved against the YAML
+file directory. A skeleton has one ``link_indices`` entry per physical atom; each entry can belong to several groups.
 
 .. code:: yaml
 
    skeletons:
-     - file_path: "benzene.xyz"
-       label: "benzene"
-       skeleton_indices: "1-6"
-       slots:
-         - group: 1
-           link_indices: "1,3"
-
+     - file_path: ./phosphine.sdf
+       label: P
+       skeleton_indices: [1]
+       bond_order_overrides: []
+       link_indices:
+         - index: 1
+           groups: [1, 2]
+           target_bond_order_sum: 3
+           max_attachments: 2
+           preferred_remove_branch_starts: [2, 3, 4]
    substituents:
-     - file_path: "methane.xyz"
-       label: "Me"
+     - file_path: ./methane.sdf
+       label: Me
        link_index: 1
        groups: [1]
-     - file_path: "water.xyz"
-       label: "OH"
+       attachment_bond_order: 1
+     - file_path: ./water.sdf
+       label: OH
        link_index: 1
-       groups: [1]
-
+       groups: [2]
+       attachment_bond_order: 1
    algorithm:
-     name: jlgo
+     name: etkdg
+     options:
+       random_seed: 42
+       num_conformers: 2
 
-Each of the two sites has three choices: keep the original branch, attach ``Me``, or attach ``OH``. The all-original
-choice is excluded, so this example generates ``3² - 1 = 8`` combinations: four single substitutions and four double
-substitutions.
+Verify these example indices against your actual files. Run with ``-cm global`` to allow Me/OH mixtures on P; the
+independent default generates the two groups separately and takes their union.
 
-Direct input
-============
+Defaults and Bond Budgets
+============================
 
-The ``direct`` input layer accepts the skeleton/substituent manifest through command-line options instead of a YAML
-file. It converts the ordered options to the same standard Iterate configuration used by YAML input.
+``target_bond_order_sum`` is the sum of adjacent bond orders, not oxidation state or neighbor count. Its default is
+RDKit's default valence for the element, not the maximum valence inferred from the input. Pentavalent P therefore needs
+an explicit target of ``5``. Targets support nonnegative half-integers through ``12``. Internal bonds and overrides
+support ``1``, ``1.5``, ``2``, and ``3``. Attachment orders support only ``1``, ``2``, and ``3`` (default ``1``).
 
-.. code:: bash
+For every link used in the current combination, after applying internal overrides:
 
-   noglob chemsmart run iterate direct \
-      -skf ./a.gjf -skg [[1,2,3],[4,5,6]] \
-      -skf ./b.gjf -skg [1,2,3,4,5,6] \
-      -subf ./Me.gjf -subi 1 -subg [1,2] \
-      -subf ./OH.gjf -subi 1 -subg [3] \
-      -cm global \
-      etkdg --num-conformers 20
+.. code:: text
 
-``-skg [1,2,3]`` is the flat ``link_index`` shorthand and consumes one implicit group. ``-skg [[1,2],[3,4]]`` defines
-explicit slots; the direct input adapter assigns their group numbers automatically. ``-subg`` lists the global groups a
-substituent can fill, so ``-subg [1,3]`` makes that substituent available to groups 1 and 3.
+   required removal = initial bond-order sum + sum(attachment orders) - target
+   initial - actually removed + actually added = target
 
-Group numbers are assigned globally in skeleton input order. Flat ``-skg`` values consume one group; each nested slot
-consumes one group. Optional ``-skl`` and ``-subl`` labels are not inferred from file stems. When omitted, or when the
-placeholder ``none`` is used, Iterate keeps the existing defaults: ``skeleton1``, ``skeleton2`` ... and
-``substituent1``, ``substituent2`` ...
+An unused link is not cleaned and is not forced to meet a new target. A zero requirement does not cause automatic
+deletion, but mandatory deletions still apply and can make the combination infeasible. A negative requirement cannot
+be fixed by deletion. No hydrogen is added, and removal is never truncated or rounded to an approximate match.
 
-Shell quoting matters only before Click receives the arguments. Bash usually passes square-bracket list values directly.
-zsh expands square brackets as globs, so quote list arguments or prefix the command with ``noglob``. Click still
-receives the literal list string, for example ``[[1,2,3],[4,5,6]]``.
+``max_attachments`` defaults to ``1`` and counts incoming substituents, not branches to remove. Substituents plan their
+own cleanup once using their declared attachment order and RDKit default capacity; there is no substituent target
+field. Existing vacancies count toward the capacity needed for double/triple attachments.
 
-To cap the number of substituted sites in each generated combination, use the CLI-only ``-ms/--max-substituted-sites``
-option:
+Branch Selection and Protection
+===============================
 
-.. code:: bash
+``remove_branch_starts`` lists mandatory deletions; any remaining required capacity is selected automatically.
+``preferred_remove_branch_starts`` lists candidates to try first without requiring them all to be deleted. Both default
+to empty and cannot both be nonempty. Within each candidate tier, selection orders branches by atom count, the atomic
+number of the actual directly bonded starting atom, then its original index. Thus equal-sized H/F branches prefer H
+regardless of atom numbering. Ordered backtracking finds an exact sum, rather than greedily accepting the first branch.
 
-   chemsmart run iterate yaml -f config.yaml -ms 2
-   chemsmart run iterate yaml -f config.yaml --max-substituted-sites 2
+Each branch is the start-side component after cutting the link--start bond. Manual starts must be valid, distinct,
+and directly bonded. Rings that remain connected after the cut, protected ``skeleton_indices``, other configured link
+atoms, overlapping deletions, and duplicate manual starts are rejected. Automatic candidates exclude illegal branches.
+Double and triple bonds can be cut when the remaining protections and budget permit it. All site plans are checked
+together before a worker executes them; workers do not choose new branches.
 
-When this option is omitted, or when it is set to ``0``, Iterate uses the unlimited historical behavior. Positive
-integers enable the limit. The value belongs to the command line only; it is not supported in the YAML manifest or the
-YAML template.
+``skip_cleanup`` defaults to ``false``. It preserves all atoms and conflicts with nonempty removal lists. For a skeleton
+link it supplies one attachment opportunity, conflicts with an explicitly supplied ``max_attachments``, and still
+requires the final target equality. For a substituent it bypasses internal cleanup and its implicit valence check;
+use prepared inputs for special capacities that the default cannot describe. It does not guarantee that an embedding
+algorithm or force field will accept the resulting chemistry.
 
-Skeleton entries
-================
+Explicit Graphs and Overrides
+================================
 
-Each entry under ``skeletons`` accepts:
+Each molecule entry may contain, for example:
 
-``file_path``
-   Path to the skeleton molecule. This field is required.
+.. code:: yaml
 
-``label``
-   Identifier used in combination labels and separate-output filenames. Labels are optional, but explicit, unique labels
-   are recommended. A label must contain only characters accepted for safe filenames.
+   bond_order_overrides:
+     - atoms: [1, 2]
+       order: 1
 
-``link_index`` or ``slots``
-   The skeleton attachment sites. Every skeleton must define exactly one of these forms. Atom indices are 1-based.
+Overrides modify existing internal edges only. Missing edges, self-bonds, invalid numbers, and duplicate undirected
+pairs are errors. SDF input retains its explicit atom/bond table; coordinate-only input is inferred once. Corrected
+bonds are retained through planning, deletion remapping, worker dispatch, and assembly. ETKDG builds the declared
+single/double/triple connection directly and never downgrades an unsupported aromatic bond to single. An unrepresentable
+aromatic graph is an algorithm failure with a reason.
 
-``skeleton_indices``
-   Optional 1-based indices identifying the skeleton core during branch preprocessing. They help distinguish core atoms
-   from branches to remove at the selected attachment sites; they do not mean that all other atoms are unconditionally
-   discarded. Every attachment atom must be included.
+JLGO keeps each fragment rigid and uses the same explicit assembly graph. Its attachment distance estimate is the
+covalent-radius sum for a single bond, multiplied by ``0.90`` for a double bond or ``0.85`` for a triple bond. Each
+attachment has its own distance constraint, including multiple attachments to one skeleton atom. These are geometric
+estimates, not element-specific chemical validity rules.
 
-Substituent entries
-===================
+XYZ output stores coordinates and elements only. Reopening it cannot restore declared bond orders. The plain-text
+report retains original/corrected input bonds, executed deletion plans, index mappings, attachment counts, and the final
+explicit bond table in output atom order. Use these tables when checking overrides and multiple bonds.
 
-Each entry under ``substituents`` accepts:
-
-``file_path``
-   Path to the substituent molecule. This field is required.
-
-``label``
-   Identifier used in combination labels and separate-output filenames. The same filename-safety and uniqueness rules as
-   skeleton labels apply.
-
-``link_index``
-   The single 1-based atom that bonds to the skeleton. A substituent needs one attachment atom to participate in
-   generation.
-
-``groups``
-   One or more group numbers that the substituent may fill. This field is required for YAML input. A substituent can be
-   made available to several groups, for example ``groups: [1, 2]``.
-
-Index formats
-=============
-
-``link_index``, ``link_indices`` and ``skeleton_indices`` accept the following forms:
-
--  an integer: ``1``;
--  a list of integers: ``[1, 5]``;
--  a comma-separated string: ``"1,5"``;
--  a range string: ``"1-5,8"``.
-
-All indices are 1-based. Duplicate attachment sites within one field are rejected during configuration validation. Each
-generated combination assigns at most one substituent to each skeleton position.
-
-*********************************
+***********************************
  Attachment Groups and Expansion
-*********************************
+***********************************
 
-Groups determine which substituents are candidates for which skeleton sites. Group numbers are global across the entire
-YAML file, contiguous, and start at 1:
+Distinct group numbers form a global contiguous sequence starting at ``1``; a group may occur at several indices.
+For each active atom, Iterate enumerates zero through ``max_attachments`` attachments with replacement. AA, AB, and BB
+are distinct multisets; BA is not a separate combination. Different actual deletion sets remain distinct.
+Only one deterministic exact cleanup solution is selected per atom and attachment sum, with cached feasibility results.
+The all-empty combination is excluded.
 
--  a skeleton using ``link_index`` occupies one implicit group;
--  a skeleton using ``slots`` occupies one group per slot.
+``independent`` runs each group separately, then deduplicates their union. It does not mix groups on a shared atom.
+``global`` pools the allowed candidates from all of an atom's groups before enumeration. ``--max-substituted-sites``
+counts actual attachments across the entire combination: two attachments on one P count as two. Omitted or ``0`` means
+unlimited. Display-label collisions are resolved using a stable identity suffix.
 
-For example, if the first skeleton uses ``link_index`` and the second has two slots, their group numbers are 1 and then
-2--3 respectively. Every substituent's ``groups`` values must refer to groups defined by the skeletons.
+Configuration errors are distinct from ordinary bond-budget rejections. Infeasible selections are reported and filtered
+before worker dispatch. If no feasible nonempty combinations remain, the run returns ``ITR-PLAN-001`` with a readable
+explanation. Embedding/optimization failures have their own execution-stage details.
 
-``link_index`` shorthand
-========================
-
-``link_index`` is convenient for a single-site screen or for defining one implicit group of skeleton sites:
-
-.. code:: yaml
-
-   skeletons:
-     - file_path: "core.xyz"
-       label: "core"
-       link_index: "1,3"
-
-   substituents:
-     - file_path: "methyl.xyz"
-       label: "Me"
-       link_index: 1
-       groups: [1]
-     - file_path: "hydroxyl.xyz"
-       label: "OH"
-       link_index: 1
-       groups: [1]
-
-All link atoms in one ``link_index`` field belong to the same automatically assigned implicit group and participate in
-one combination expansion. The example above therefore gives each site three choices: keep the original branch, attach
-``Me`` or attach ``OH``. The all-original choice is excluded, so two sites generate ``3² - 1 = 8`` structures, including
-single- and double-substituted structures.
-
-Single-value ``link_index`` is the one-site special case of the same rule. Use explicit ``slots`` when different groups
-of sites need different substituent pools or different ``independent``/``global`` cross-combination behavior.
-
-Explicit slots
-==============
-
-A slot contains one group number and one or more skeleton positions:
-
-.. code:: yaml
-
-   skeletons:
-     - file_path: "core.xyz"
-       label: "core"
-       slots:
-         - group: 1
-           link_indices: "1,3"
-         - group: 2
-           link_indices: "8"
-
-All positions within one slot are expanded together. In the first slot above, positions 1 and 3 therefore participate in
-the same Cartesian product. The second slot can use a different set of substituents through group 2.
-
-Combination modes
+Python Interfaces
 =================
 
-``-cm/--combination-mode`` controls whether *different explicit slots* are cross-combined. Each position always has an
-implicit "keep the original branch" choice, and the all-original result is excluded.
+Python task callers validate new-model input with ``validate_iterate_config`` and place the returned ``skeletons`` and
+``substituents`` in ``IterateJobSettings``. YAML and direct commands perform this normalization at their input boundary.
+The runner consumes the normalized configuration and plans cleanup before worker dispatch.
 
-Suppose slot ``R1`` has candidates ``A`` and ``B``, and slot ``R2`` has candidate ``C``:
-
-``independent`` (default)
-   Expand each slot separately and take the union. This gives three structures: ``R1=A``, ``R1=B`` and ``R2=C``. If a
-   single slot contains several positions, those positions are still expanded together.
-
-``global``
-   Combine all slots in one Cartesian product. This gives five structures: the three single substitutions plus
-   ``R1=A/R2=C`` and ``R1=B/R2=C``.
-
-For skeletons using ``link_index`` instead of explicit ``slots``, all listed link atoms form one implicit group and one
-virtual slot. ``independent`` and ``global`` therefore produce the same combination set for that skeleton, and both
-modes allow multi-site substitutions within the implicit group.
-
-``-ms/--max-substituted-sites`` counts the non-empty assignments in each generated combination. In ``independent`` mode
-the count is limited within the current independently expanded slot/group. In ``global`` mode the count is limited
-across all slots/groups participating in the current skeleton's combination, so with ``-ms 2`` the two assignments may
-come from one group or from two different groups. The limit is evaluated separately for each skeleton in the YAML file.
-
-.. code:: bash
-
-   chemsmart run iterate yaml -f config.yaml -ms 2 jlgo
-
-.. important::
-
-   ``--combination-mode`` controls whether different explicit slots are cross-combined. It does not split a multi-value
-   ``link_index`` into several groups; a skeleton with ``link_index`` still occupies one implicit group.
-
-.. note::
-
-   ``max_substituted_sites`` is intentionally not a YAML field. If it appears at the top level, in ``algorithm``, in a
-   skeleton entry or in a substituent entry, the existing unknown-key validation rejects the configuration.
+Cleanup uses ``MolecularFragment``, ``CleanupPlanner``, ``CleanupPlan`` and ``execute_cleanup``.
+Plans receive the actual
+sum of attachment bond orders; execution returns the cleaned fragment and its original-to-current atom mapping.
+Both algorithm builders accept a ``MolecularFragment`` and a ``list[Attachment]``. Each attachment explicitly supplies
+its fragment, mapped 1-based skeleton/substituent link indices and bond order. The algorithms validate these objects
+and use their retained graphs.
 
 *********************
  Algorithm Selection
@@ -396,8 +307,8 @@ A run terminates normally only when every requested combination and output write
 an error termination, but its successfully delivered structures are retained.
 
 The report records an internal status of ``0`` for normal termination, ``1`` for runtime error termination, or ``130``
-for an interrupted run. The generic CHEMSMART CLI launcher does not reinterpret this internal status as its own process
-exit code. CLI usage or YAML configuration errors still fail before molecule generation with Click exit code ``2`` and
+for an interrupted run. The production CLI returns a nonzero exit status on a failed Iterate run.
+CLI usage or YAML configuration errors fail before molecule generation with Click exit code ``2`` and
 do not create an Iterate run report.
 
 The report can list several error codes when several failure types occur:
@@ -408,6 +319,8 @@ The report can list several error codes when several failure types occur:
 
    -  -  Error code
       -  Meaning
+   -  -  ``ITR-PLAN-001``
+      -  No feasible nonempty combinations; inspect bond-budget rejections.
    -  -  ``ITR-INPUT-001``
       -  Input molecule load error before combination execution.
    -  -  ``ITR-EXEC-001``
@@ -430,7 +343,7 @@ The report can list several error codes when several failure types occur:
    # Merged output with the default ETKDG algorithm
    chemsmart run iterate yaml -f config.yaml -o results
 
-   # Cross-combine explicit slots and write one file per structure
+   # Cross-combine explicit groups and write one file per structure
    chemsmart run --num-cores 4 iterate yaml -f config.yaml -cm global \
        --separate-outputs -d ./library
 

@@ -33,7 +33,7 @@ scheduler cores and Iterate worker processes:
 .. code:: bash
 
    chemsmart run --num-cores 4 iterate yaml -f config.yaml
-   chemsmart run --num-cores 4 iterate direct -skf core.xyz -skg [1] -subf Me.xyz -subi 1 -subg [1]
+   chemsmart run --num-cores 4 iterate direct -skf core.xyz --skeleton-link-config '[{index: 1, groups: [1]}]' -subf Me.xyz -subi 1 -subg [1]
    chemsmart sub --num-cores 4 iterate yaml -f config.yaml
 
 When omitted, the selected server's configured core count is used.
@@ -85,14 +85,14 @@ These options belong to the ``yaml`` command and are **algorithm-agnostic**.
 
    -  -  ``-cm, --combination-mode``
       -  choice
-      -  Combination strategy for explicit skeleton slots: ``independent`` (default) or ``global``. Skeletons using
-         ``link_index`` have one implicit group, so both modes produce the same combinations for that skeleton.
+      -  Combination strategy: ``independent`` (default) expands each group and deduplicates the union;
+         ``global`` pools candidates across each atom's groups before combining all atoms.
 
    -  -  ``-ms, --max-substituted-sites``
 
       -  int
 
-      -  Maximum number of substituted skeleton attachment sites allowed in one generated combination. When omitted, or
+      -  Maximum number of actual substituent attachments allowed in one generated combination. When omitted, or
          when set to ``0``, the limit is ``unlimited``. Only positive integers enable the limit. This is a CLI-only
          runtime option and is not accepted in the YAML configuration file.
 
@@ -111,26 +111,34 @@ template generation belongs to the YAML tooling path. It accepts the same execut
 YAML input, including ``-t/--timeout``, ``-cm/--combination-mode``, ``-ms/--max-substituted-sites``,
 ``-o/--outputfile``, ``--separate-outputs`` and the ``etkdg``/``jlgo`` algorithm subcommands.
 
-Each substituent optionally accepts ``remove_branch_start`` (default ``null``) and ``skip_cleanup`` (default ``false``)
-in YAML. The branch start is a 1-based atom number in the original input structure, directly bonded to its link atom.
-Cutting that bond removes the component containing the start; nonadjacent atoms and bonds that cannot separate a ring
-raise an error. Explicit removal runs even when the link atom already has an available bonding position.
+Cleanup rules, defaults, and graph overrides are defined in :doc:`iterate-structure-generation`.
+The following options repeat **once per molecule**, in file order. ``--skeleton-link-config`` is required for every
+skeleton. For the other options, omit the whole option for defaults, or use ``none``
+placeholders for individual entries. Lists/mappings accept Python literals or YAML flow
+syntax. Quote the complete value so the shell preserves it.
 
-``skip_cleanup: true`` keeps every substituent atom and its original numbering. It cannot be combined with a non-null
-``remove_branch_start``. Skeleton preprocessing and structure generation still run normally. When both fields are
-omitted, existing automatic cleanup applies: a branch is removed only at a saturated link atom, ordered by branch size,
-then the atomic number of the directly bonded branch start, then its atom index. Skeleton-core and ring protection
-apply.
+* ``--skeleton-link-config``: list of per-atom mappings: index, groups, target, maximum attachments, and cleanup.
+  A nonempty list is required; ``none`` is invalid.
+* ``--skeleton-bond-order-overrides`` and ``--substituent-bond-order-overrides``: lists of ``{atoms: [i,j], order: 1}``.
+* ``--substituent-attachment-bond-order``: ``1`` (default), ``2``, or ``3``.
+* ``--substituent-remove-branch-starts``: mandatory original 1-based branch-start list.
+* ``--substituent-preferred-remove-branch-starts``: preferred candidate list; mutually exclusive with mandatory lists.
+* ``--substituent-skip-cleanup``: ``true``/``false``; default false. Conflicts with nonempty removal lists.
 
-Direct input provides ``--substituent-remove-branch-start`` and ``--substituent-skip-cleanup``. Each option can be
-omitted entirely; if supplied, repeat it once per substituent in the same order as ``--substituent-file``. Use ``none``
-as a placeholder for the default, and explicit ``true`` or ``false`` for skip cleanup. For example, with two
-substituents:
+For example, on a PH3 file where P is atom 1:
 
 .. code:: bash
 
-   --substituent-remove-branch-start 5 --substituent-remove-branch-start none \
-   --substituent-skip-cleanup false --substituent-skip-cleanup true
+   chemsmart run iterate direct \
+       -skf phosphine.sdf -skl P \
+       --skeleton-link-config '[{index: 1, groups: [1, 2], target_bond_order_sum: 3, max_attachments: 2}]' \
+       -subf methane.sdf -subi 1 -subg '[1]' -subl Me \
+       -subf water.sdf -subi 1 -subg '[2]' -subl OH \
+       --substituent-attachment-bond-order 1 --substituent-attachment-bond-order none \
+       -cm global -ms 2 -o products etkdg --random-seed 42 --num-conformers 2
+
+The same options are preserved when ``chemsmart sub`` reconstructs a run command. Use ``--no-skip-completed`` to rerun
+an existing output after changing the configuration or implementation.
 
 .. list-table::
    :header-rows: 1
@@ -142,11 +150,11 @@ substituents:
 
    -  -  ``-skf, --skeleton-file``
       -  repeatable string
-      -  Skeleton molecule file. The number of ``-skf`` and ``-skg`` values must match.
+      -  Skeleton molecule file. Supply one matching ``--skeleton-link-config`` value per file.
 
-   -  -  ``-skg, --skeleton-groups``
-      -  repeatable Python list literal
-      -  Skeleton attachment sites. ``[1,2,3]`` is a ``link_index`` shorthand; ``[[1,2],[3,4]]`` defines explicit slots.
+   -  -  ``--skeleton-link-config``
+      -  repeatable structured list
+      -  Per-atom mappings with explicit ``index`` and ``groups``, plus optional bond targets and cleanup settings.
 
    -  -  ``-ski, --skeleton-indices``
       -  repeatable Python list literal or ``none``
@@ -174,61 +182,26 @@ substituents:
       -  Optional substituent label. If omitted, or if ``none`` is used for an entry, the existing runner default
          ``substituent1``, ``substituent2`` ... is used.
 
-Flat and Nested ``-skg``
-========================
+Group Numbering and Quoting
+===========================
 
-``-skg [1,2,3]`` means one shorthand ``link_index`` group. It is equivalent to a YAML skeleton entry with ``link_index:
-[1, 2, 3]`` and occupies one implicit global group.
-
-``-skg [[1,2],[3,4]]`` means explicit slots. It is equivalent to a YAML skeleton entry with two ``slots`` entries. The
-The direct input adapter assigns the slot ``group`` values automatically.
-
-``-skg [[1,2]]`` intentionally remains one explicit slot; it is not flattened to ``link_index``. Use the flat list form
-when you want the shorthand.
-
-Group Numbering and ``-subg``
-=============================
-
-Skeleton groups are assigned globally, contiguously, and in input order. A flat ``-skg [2,4]`` consumes one implicit
-group; each nested slot consumes one group. For example:
+Declare groups explicitly in each per-atom mapping. Distinct group IDs must form a contiguous sequence starting at 1
+across the configuration. Multiple indices may share a group; one index may belong to several groups. ``-subg`` lists
+the existing groups that accept that substituent. Quote all lists and mappings to preserve them through the shell.
 
 .. code:: bash
 
    chemsmart run iterate direct \
-       -skf a.gjf -skg [[1,3],[5,7]] \
-       -skf b.gjf -skg [2,4] \
-       -skf c.gjf -skg [[6],[8]] \
-       -subf Me.gjf -subi 1 -subg [1,3] \
-       -subf OH.gjf -subi 1 -subg [4,5]
-
-The groups are assigned as ``a`` slot 1 -> group 1, ``a`` slot 2 -> group 2, ``b`` shorthand -> group 3, ``c`` slot 1 ->
-group 4 and ``c`` slot 2 -> group 5. ``-subg`` values must refer to these existing group numbers. A substituent may
-belong to several groups, such as ``-subg [1,3]``.
-
-Shell Quoting
-=============
-
-The list syntax is parsed by Click after the shell has passed the argument through. Bash commonly accepts values like
-``[[1,2],[3,4]]`` directly. zsh treats square brackets as glob patterns, so quote the list arguments or prefix the
-command with ``noglob``:
-
-.. code:: bash
-
-   noglob chemsmart run iterate direct \
-       -skf ./a.gjf -skg [[1,2,3],[4,5,6]] \
-       -skf ./b.gjf -skg [1,2,3,4,5,6] \
-       -subf ./Me.gjf -subi 1 -subg [1,2] \
-       -subf ./OH.gjf -subi 1 -subg [3] \
-       -cm global \
-       etkdg --num-conformers 20
-
-Quoting or ``noglob`` only affects shell expansion; Click still receives the literal list strings such as
-``[[1,2,3],[4,5,6]]``.
+       -skf a.gjf --skeleton-link-config '[{index: 1, groups: [1]}, {index: 2, groups: [1, 2]}]' \
+       -skf b.gjf --skeleton-link-config '[{index: 3, groups: [3]}]' \
+       -subf Me.gjf -subi 1 -subg '[1,3]' \
+       -subf OH.gjf -subi 1 -subg '[2]' \
+       -cm global etkdg --num-conformers 20
 
 Maximum Substituted Sites
 =========================
 
-``-ms/--max-substituted-sites`` limits the number of non-empty skeleton-site assignments in each generated combination:
+``-ms/--max-substituted-sites`` limits actual attachments per combination; two on one P count as two:
 
 .. code:: bash
 
@@ -239,12 +212,12 @@ Maximum Substituted Sites
 The default is unlimited. Passing ``-ms 0`` is also treated as unlimited; negative values, floats and non-numeric values
 are rejected as CLI usage errors before generation begins.
 
-In ``independent`` mode the limit applies to the current independently expanded slot/group. In ``global`` mode it
-applies to the total assignments in the current skeleton combination across all participating slots/groups. The limit is
+In ``independent`` mode the limit applies to the current independently expanded group. In ``global`` mode it
+applies to the total assignments in the current skeleton combination across all participating groups. The limit is
 applied per skeleton and does not accumulate across different skeleton entries.
 
-For a skeleton using ``link_index`` rather than explicit ``slots``, all listed link atoms belong to one automatically
-assigned implicit group and participate in the same combination expansion. ``max_substituted_sites`` is not a YAML key;
+The limit counts attachments, including repeated attachments on a single atom.
+``max_substituted_sites`` is not a YAML key;
 adding it to the top-level file, the ``algorithm`` block, a skeleton entry or a substituent entry is rejected by
 configuration validation.
 
@@ -272,12 +245,6 @@ Output Options
    -  -  ``-d, --directory``
       -  string
       -  Directory to save separate output files. Only valid with ``--separate-outputs``.
-
-.. note::
-
-   The legacy options ``-m/--method``, ``-s/--sphere-direction-samples-number`` and
-   ``-a/--axial-rotations-sample-number`` have been **removed**. Algorithm parameters now live exclusively on the
-   algorithm subcommands (see below).
 
 ***********************
  Algorithm Subcommands
@@ -459,11 +426,10 @@ YAML ``algorithm`` block (ETKDG example):
    # Generate a template YAML configuration file
    chemsmart run iterate yaml -g my_config.yaml
 
-      # Equivalent direct input without a YAML file
-      noglob chemsmart run iterate direct \
-         -skf ./a.gjf -skg [[1,2,3],[4,5,6]] \
-         -skf ./b.gjf -skg [1,2,3,4,5,6] \
-         -subf ./Me.gjf -subi 1 -subg [1,2] \
-         -subf ./OH.gjf -subi 1 -subg [3] \
-         -cm global \
-         etkdg --num-conformers 20
+   # Direct input with shared groups
+   chemsmart run iterate direct \
+       -skf ./a.gjf --skeleton-link-config '[{index: 1, groups: [1]}, {index: 2, groups: [1, 2]}]' \
+       -skf ./b.gjf --skeleton-link-config '[{index: 1, groups: [3]}]' \
+       -subf ./Me.gjf -subi 1 -subg '[1,2]' \
+       -subf ./OH.gjf -subi 1 -subg '[3]' \
+       -cm global etkdg --num-conformers 20

@@ -9,6 +9,13 @@ from rdkit.Chem import AllChem
 from rdkit.Geometry import Point3D
 
 from chemsmart.io.molecules.structure import Molecule
+from chemsmart.jobs.iterate.iterate import (
+    BOND_TYPES,
+    Attachment,
+    MolecularFragment,
+    assembly_graph,
+    validate_analyzer_inputs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,79 +53,73 @@ class IterateETKDGAnalyzer:
 
     def __init__(
         self,
-        skeleton: Molecule,
-        substituents: list,
+        skeleton: MolecularFragment,
+        substituents: list[Attachment],
         options: Optional[dict] = None,
     ):
         """
         Parameters
         ----------
-        skeleton : Molecule
-            Preprocessed skeleton molecule. All old groups are removed in a
+        skeleton : MolecularFragment
+            Cleaned skeleton and retained bond graph. Branches are removed in a
             single batch beforehand, so every substituent attaches to this
             same skeleton.
-        substituents : list of tuple
-            One ``(substituent, skeleton_link_index, substituent_link_index)``
-            tuple per attachment, where ``substituent`` is a preprocessed
-            :class:`Molecule` and both link indices are 1-based. A single
-            attachment is simply a list holding one tuple.
+        substituents : list[Attachment]
+            Explicit fragment graphs, mapped 1-based links, and bond orders.
         options : dict, optional
             ETKDG algorithm options (see the ``etkdg`` entry in the
             algorithm registry).
         """
-        self.skeleton = skeleton
-        # Store each attachment with 0-based link indices for RDKit.
+        self.skeleton_fragment, self.attachments = validate_analyzer_inputs(
+            skeleton, substituents
+        )
+        self.skeleton = self.skeleton_fragment.molecule
         self.substituents = [
-            (substituent, skeleton_link_index - 1, substituent_link_index - 1)
-            for (
-                substituent,
-                skeleton_link_index,
-                substituent_link_index,
-            ) in substituents
+            (
+                a.fragment.molecule,
+                a.skeleton_link_index - 1,
+                a.substituent_link_index - 1,
+            )
+            for a in self.attachments
         ]
+        self.combined_graph = assembly_graph(
+            self.skeleton_fragment, self.attachments
+        )
         self.options = dict(options or {})
 
     @staticmethod
     def _prepare_molecule(molecule: Chem.Mol) -> Chem.Mol:
         """Return an embeddable copy of the combined molecule.
 
-        Clears aromatic flags on atoms/bonds that are not in a ring,
-        Kekulizes the remaining aromatic rings (falling back to single bonds
-        on failure), sanitizes while skipping strict valence checks (so
-        metals and unusual valences do not fail early), and removes any
-        conformers. The input molecule is not modified.
+        Initialize RDKit properties without changing declared bond orders.
+        Unsupported aromatic graphs raise an explicit algorithm error.
         """
         mol = Chem.Mol(molecule)
-        editable = Chem.RWMol(mol)
-        for bond in editable.GetBonds():
+        # Aromatic 1.5 is supported only when RDKit can represent the graph.
+        # Never downgrade explicit bonds to make embedding succeed.
+        Chem.GetSymmSSSR(mol)
+        for bond in mol.GetBonds():
             if (
                 bond.GetBondType() == Chem.BondType.AROMATIC
                 and not bond.IsInRing()
             ):
-                bond.SetBondType(Chem.BondType.SINGLE)
-                bond.SetIsAromatic(False)
-        for atom in editable.GetAtoms():
-            if atom.GetIsAromatic() and not atom.IsInRing():
-                atom.SetIsAromatic(False)
-        mol = editable.GetMol()
-        try:
-            Chem.Kekulize(mol, clearAromaticFlags=True)
-        except Exception:
-            editable = Chem.RWMol(mol)
-            for bond in editable.GetBonds():
-                if bond.GetBondType() == Chem.BondType.AROMATIC:
-                    bond.SetBondType(Chem.BondType.SINGLE)
-                    bond.SetIsAromatic(False)
-            for atom in editable.GetAtoms():
-                atom.SetIsAromatic(False)
-            mol = editable.GetMol()
+                raise ValueError(
+                    "Non-ring aromatic (1.5) bond cannot be embedded; supply bond_order_overrides."
+                )
         mol.UpdatePropertyCache(strict=False)
-        try:
-            Chem.SanitizeMol(
-                mol, sanitizeOps=Chem.SANITIZE_ALL ^ Chem.SANITIZE_PROPERTIES
+        Chem.SanitizeMol(
+            mol, sanitizeOps=Chem.SANITIZE_ALL ^ Chem.SANITIZE_PROPERTIES
+        )
+        # Sanitization may perceive aromaticity on explicit alternating bonds.
+        # Restore the declared graph; do not silently replace override orders.
+        for original, bond in zip(molecule.GetBonds(), mol.GetBonds()):
+            bond.SetBondType(original.GetBondType())
+            bond.SetIsAromatic(
+                original.GetBondType() == Chem.BondType.AROMATIC
             )
-        except Exception:
-            pass
+        for atom in mol.GetAtoms():
+            atom.SetIsAromatic(any(b.GetIsAromatic() for b in atom.GetBonds()))
+        mol.UpdatePropertyCache(strict=False)
         mol.RemoveAllConformers()
         return mol
 
@@ -227,77 +228,27 @@ class IterateETKDGAnalyzer:
             energyTol=self._FORCE_FIELD_ENERGY_TOL,
         )
 
-    def _rough_place_substituents(self) -> list:
-        """Rigidly translate each substituent near its skeleton link atom.
-
-        The exact placement is unimportant because ETKDG regenerates the
-        substituent atoms; this only provides a complete, non-degenerate
-        starting conformer and a sensible connecting-bond distance for every
-        attachment. Each substituent is placed independently.
-        """
-        skel_positions = self.skeleton.positions
-        centroid = skel_positions.mean(axis=0)
-
-        placed = []
-        for substituent, skeleton_link, substituent_link in self.substituents:
-            sub_positions = substituent.positions
-            skel_link_pos = skel_positions[skeleton_link]
-            direction = skel_link_pos - centroid
-            norm = float(np.linalg.norm(direction))
-            if norm < 1e-6:
-                direction = np.array([1.0, 0.0, 0.0])
-            else:
-                direction = direction / norm
-
-            target = skel_link_pos + 1.5 * direction
-            translation = target - sub_positions[substituent_link]
-            new_positions = sub_positions + translation
-
-            placed.append(
-                Molecule(
-                    symbols=substituent.chemical_symbols,
-                    positions=new_positions,
-                    charge=substituent.charge,
-                    multiplicity=substituent.multiplicity,
-                    frozen_atoms=substituent.frozen_atoms,
+    def _build_combined_rdmol(self) -> tuple[Chem.Mol, int]:
+        """Build all internal and attachment bonds from the planned graphs."""
+        combined = self.skeleton_fragment.to_rdkit()
+        offset = len(self.skeleton)
+        pairs = []
+        for item in self.attachments:
+            combined = Chem.CombineMols(combined, item.fragment.to_rdkit())
+            pairs.append(
+                (
+                    item.skeleton_link_index - 1,
+                    offset + item.substituent_link_index - 1,
+                    item.bond_order,
                 )
             )
-        return placed
-
-    def _build_combined_rdmol(self) -> tuple[Chem.Mol, int]:
-        """Join the skeleton and every substituent into one RDKit molecule.
-
-        Each fragment is converted to RDKit separately, so its bonds come
-        from its own geometry and no spurious cross-fragment bonds are
-        inferred from overlapping coordinates. The fragments are merged in
-        order (skeleton first, then each substituent), and one explicit
-        single bond connects each skeleton link atom to its substituent link
-        atom. Every substituent is therefore built into the same molecule
-        before a single ETKDG embedding runs, keeping the topology correct
-        regardless of the rough substituent placement.
-        """
-        n_skeleton = len(self.skeleton)
-        placed_subs = self._rough_place_substituents()
-
-        combined = self.skeleton.to_rdkit()
-        offset = n_skeleton
-        bond_pairs = []
-        for (substituent, skeleton_link, substituent_link), placed in zip(
-            self.substituents, placed_subs
-        ):
-            substituent_rdmol = placed.to_rdkit()
-            bond_pairs.append((skeleton_link, offset + substituent_link))
-            combined = Chem.CombineMols(combined, substituent_rdmol)
-            offset += len(substituent)
-
+            offset += len(item.fragment.molecule)
         editable = Chem.RWMol(combined)
-        for skeleton_atom, substituent_atom in bond_pairs:
-            editable.AddBond(
-                skeleton_atom, substituent_atom, Chem.BondType.SINGLE
-            )
-        combined_mol = editable.GetMol()
-        combined_mol.UpdatePropertyCache(strict=False)
-        return combined_mol, n_skeleton
+        for a, b, order in pairs:
+            editable.AddBond(a, b, BOND_TYPES[order])
+        mol = editable.GetMol()
+        mol.UpdatePropertyCache(strict=False)
+        return mol, len(self.skeleton)
 
     @staticmethod
     def _score(molecule: Chem.Mol, conformer_id: int) -> float:
@@ -343,6 +294,22 @@ class IterateETKDGAnalyzer:
         self, molecule: Chem.Mol, conformer_id: int
     ) -> Molecule:
         """Convert an ETKDG result RDKit molecule back to a ``Molecule``."""
+        # Verify the actual RDKit graph after embedding/optional force fields,
+        # not merely the declared graph supplied to the analyzer.
+        actual = sorted(
+            (
+                min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) + 1,
+                max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) + 1,
+                b.GetBondTypeAsDouble(),
+            )
+            for b in molecule.GetBonds()
+        )
+        from chemsmart.jobs.iterate.iterate import bond_table
+
+        if actual != bond_table(self.combined_graph):
+            raise ValueError(
+                "RDKit changed declared bond orders during optimization."
+            )
         conformer = molecule.GetConformer(conformer_id)
         n_atoms = molecule.GetNumAtoms()
         positions = np.array(

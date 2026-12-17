@@ -24,7 +24,7 @@ Example:
 
 \b
 chemsmart run iterate yaml -f config.yaml jlgo --max-starts 16
-chemsmart run iterate direct -skf core.gjf -skg '[1]' -subf Me.gjf -subi 1 -subg '[1]' jlgo --max-starts 16
+chemsmart run iterate direct -skf core.gjf --skeleton-link-config '[{{index: 1, groups: [1]}}]' -subf Me.gjf -subi 1 -subg '[1]' jlgo --max-starts 16
 """
 
 ETKDG_HELP = f"""\
@@ -39,7 +39,7 @@ Example:
 
 \b
 chemsmart run iterate yaml -f config.yaml etkdg --num-conformers 50
-chemsmart run iterate direct -skf core.gjf -skg '[1]' -subf Me.gjf -subi 1 -subg '[1]' etkdg --num-conformers 50
+chemsmart run iterate direct -skf core.gjf --skeleton-link-config '[{{index: 1, groups: [1]}}]' -subf Me.gjf -subi 1 -subg '[1]' etkdg --num-conformers 50
 """
 
 

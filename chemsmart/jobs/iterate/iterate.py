@@ -1,385 +1,495 @@
+"""Explicit fragment graphs and exact, combination-local cleanup planning.
+
+Atom indices in public plans/configuration are 1-based; graph nodes are 0-based.
+All accounting uses integer half-bond units. No coordinates are inferred again
+once a fragment has been loaded. Chemistry/embedding acceptance is separate
+from the bond budget enforced here.
+"""
+
 import logging
+from dataclasses import dataclass
+from functools import lru_cache
 
 import networkx as nx
 from rdkit import Chem
+from rdkit.Chem import rdDetermineBonds
 
 from chemsmart.io.molecules.structure import Molecule
+from chemsmart.utils.iterate import bond_order_units
 
 logger = logging.getLogger(__name__)
 
+BOND_TYPES = {
+    1: Chem.BondType.SINGLE,
+    1.5: Chem.BondType.AROMATIC,
+    2: Chem.BondType.DOUBLE,
+    3: Chem.BondType.TRIPLE,
+}
 
-class BasePreprocessor:
-    """Shared single- and multi-site molecular preprocessing framework.
 
-    A single attachment site is represented by a one-element ``link_indices``
-    list. For any number of sites, removal decisions are made against the
-    original molecule and applied together so atom indices are remapped only
-    once. Subclasses customize only how a removable branch is selected.
+class InfeasibleCleanup(ValueError):
+    """A valid configuration cannot balance this particular attachment sum."""
 
-    Parameters
-    ----------
-    molecule : Molecule
-        Original molecule to preprocess.
-    link_indices : list[int]
-        One or more 1-based attachment atom indices.
+
+def _infer_xyz_graph(molecule):
+    """Infer an XYZ's complete bond assignment within Iterate only.
+
+    Store a Kekule assignment so exact cleanup counts use integer bonds.
+    This conversion applies only to inferred XYZ orders, before overrides.
+    This experimental path supports closed-shell molecules. An unspecified
+    molecular charge is assumed to be zero and recorded in the graph.
+    Inference failures are explicit; distance-only orders are not a fallback.
     """
-
-    def __init__(self, molecule: Molecule, link_indices: list[int]):
-        self.molecule = molecule
-        self.link_indices = [index - 1 for index in link_indices]
-        self._validate_link_indices()
-
-    def _validate_link_indices(self) -> None:
-        """Validate the original 0-based attachment indices."""
-        if not self.link_indices:
-            raise ValueError("At least one link index is required.")
-        if len(set(self.link_indices)) != len(self.link_indices):
-            raise ValueError("Link indices must be unique.")
-
-        atom_count = len(self.molecule)
-        invalid = [
-            index + 1
-            for index in self.link_indices
-            if index < 0 or index >= atom_count
+    if molecule.multiplicity not in (None, 1):
+        raise ValueError(
+            "Iterate XYZ rdDetermineBonds currently supports only singlets; "
+            "use an explicit SDF graph for an open-shell fragment."
+        )
+    charge = molecule.charge if molecule.charge is not None else 0
+    if isinstance(charge, bool) or int(charge) != charge:
+        raise ValueError("Iterate XYZ inference requires an integer charge.")
+    editable = Chem.RWMol()
+    for symbol in molecule.chemical_symbols:
+        atom = Chem.Atom(symbol)
+        atom.SetNoImplicit(True)
+        editable.AddAtom(atom)
+    rd_mol = editable.GetMol()
+    conf = Chem.Conformer(len(molecule))
+    for i, xyz in enumerate(molecule.positions):
+        conf.SetAtomPosition(i, tuple(float(x) for x in xyz))
+    rd_mol.AddConformer(conf)
+    try:
+        rdDetermineBonds.DetermineConnectivity(rd_mol)
+        rdDetermineBonds.DetermineBondOrders(
+            rd_mol, charge=int(charge), maxIterations=10000
+        )
+        aromatic_bonds = [
+            (bond.GetBeginAtomIdx() + 1, bond.GetEndAtomIdx() + 1)
+            for bond in rd_mol.GetBonds()
+            if bond.GetIsAromatic()
         ]
-        if invalid:
-            raise ValueError(
-                f"Link indices {invalid} are out of bounds for a molecule "
-                f"with {atom_count} atoms."
+        Chem.Kekulize(rd_mol, clearAromaticFlags=True)
+    except (ValueError, RuntimeError) as exc:
+        raise ValueError(
+            f"Iterate XYZ rdDetermineBonds failed (charge={charge}): {exc}. "
+            "Check connectivity, explicit H and charge, or supply an SDF "
+            "with explicit bonds. Overrides are applied after inference."
+        ) from exc
+    graph = nx.Graph()
+    for atom in rd_mol.GetAtoms():
+        graph.add_node(atom.GetIdx(), formal_charge=atom.GetFormalCharge())
+    for bond in rd_mol.GetBonds():
+        graph.add_edge(
+            bond.GetBeginAtomIdx(),
+            bond.GetEndAtomIdx(),
+            bond_order=bond.GetBondTypeAsDouble(),
+        )
+    graph.graph.update(
+        bond_source="rdDetermineBonds",
+        inference_charge=int(charge),
+        charge_assumed=molecule.charge is None,
+        bond_representation="kekule",
+        inferred_aromatic_bonds=aromatic_bonds,
+    )
+    logger.info(
+        "Iterate XYZ rdDetermineBonds -> Kekule: charge=%s (%s)",
+        charge,
+        "assumed neutral" if molecule.charge is None else "from input",
+    )
+    return graph
+
+
+@dataclass
+class MolecularFragment:
+    molecule: Molecule
+    graph: nx.Graph
+
+    @classmethod
+    def from_molecule(cls, molecule, overrides=(), file_path=None):
+        """Preserve SDF bonds; infer XYZ orders with rdDetermineBonds once."""
+        if file_path and str(file_path).lower().endswith(".sdf"):
+            supplier = Chem.SDMolSupplier(
+                str(file_path), removeHs=False, sanitize=False
             )
-
-    def run(self) -> tuple[Molecule, dict[int, int]]:
-        """Remove one branch per saturated attachment site in one pass.
-
-        Returns
-        -------
-        tuple[Molecule, dict[int, int]]
-            Processed molecule and a mapping from original 1-based atom
-            indices to processed 1-based atom indices.
-        """
-        graph = self.molecule.to_graph()
-        link_set = set(self.link_indices)
-        remove_indices: set[int] = set()
-
-        for link_index in self.link_indices:
-            if self._has_available_bonding_position(graph, link_index):
-                continue
-
-            branch = self._select_removal_branch(graph, link_index)
-            other_links = (link_set - {link_index}).intersection(branch)
-            if other_links:
-                formatted = sorted(index + 1 for index in other_links)
+            rd_mol = next(iter(supplier), None)
+            if rd_mol is None:
                 raise ValueError(
-                    f"Removing a branch at link index {link_index + 1} "
-                    f"would remove other attachment link indices {formatted}."
+                    f"Cannot read explicit SDF graph: {file_path}"
                 )
-
-            overlap = remove_indices.intersection(branch)
-            if overlap:
-                formatted = sorted(index + 1 for index in overlap)
-                raise ValueError(
-                    "Removal branches for different attachment sites "
-                    f"overlap at atom indices {formatted}."
-                )
-            remove_indices.update(branch)
-
-        keep_indices = sorted(set(range(len(self.molecule))) - remove_indices)
-        if not keep_indices:
-            raise ValueError(
-                "All atoms would be removed during preprocessing."
-            )
-
-        processed = self._extract_molecule(keep_indices)
-        index_map = {
-            original + 1: new + 1 for new, original in enumerate(keep_indices)
-        }
-        return processed, index_map
-
-    def _select_removal_branch(
-        self, graph: nx.Graph, link_index: int
-    ) -> list[int]:
-        """Select the smallest detachable branch at a saturated link atom."""
-        branch = self._detect_smallest_branch(graph, link_index)
-        if not branch:
-            raise ValueError(
-                f"Link atom at index {link_index + 1} is saturated, but no "
-                "removable branch was found."
-            )
-        return branch
-
-    def _has_available_bonding_position(
-        self, graph: nx.Graph, link_index: int
-    ) -> bool:
-        """Return whether a link atom can accept another single bond."""
-        bond_order_sum = sum(
-            graph.get_edge_data(link_index, neighbor).get("bond_order", 1.0)
-            for neighbor in graph.neighbors(link_index)
-        )
-        element = self.molecule.chemical_symbols[link_index]
-        return bond_order_sum < (self._get_max_bonding_capacity(element) - 0.1)
-
-    def _detect_smallest_branch(
-        self, graph: nx.Graph, link_index: int
-    ) -> list[int]:
-        """Find the smallest branch disconnected by cutting one link bond."""
-        neighbors = sorted(graph.neighbors(link_index))
-        if not neighbors:
-            logger.warning(
-                "Link atom at index %s (1-based) has no neighbors.",
-                link_index + 1,
-            )
-            return []
-
-        branches: list[list[int]] = []
-        for neighbor in neighbors:
-            graph_copy = graph.copy()
-            graph_copy.remove_edge(link_index, neighbor)
-            component = nx.node_connected_component(graph_copy, neighbor)
-            if link_index not in component:
-                branches.append(sorted(component))
-
-        if not branches:
-            return []
-        return min(
-            branches,
-            key=lambda branch: self._branch_sort_key(
-                graph, link_index, branch
-            ),
-        )
-
-    def _branch_sort_key(self, graph, link_index, branch_atom_indices):
-        """Rank by size, actual bonded start's atomic number, then index."""
-        branch_atom_count = len(branch_atom_indices)
-        branch_start_index = next(
-            neighbor_index
-            for neighbor_index in graph.neighbors(link_index)
-            if neighbor_index in branch_atom_indices
-        )
-        branch_start_atomic_number = Chem.GetPeriodicTable().GetAtomicNumber(
-            self.molecule.chemical_symbols[branch_start_index]
-        )
-        return (
-            branch_atom_count,
-            branch_start_atomic_number,
-            branch_start_index,
-        )
-
-    def _extract_molecule(self, indices: list[int]) -> Molecule:
-        """Return a molecule containing selected 0-based atom indices."""
-        if not indices:
-            raise ValueError("Cannot create molecule with no atoms.")
-
-        indices = sorted(indices)
-        frozen_atoms = None
-        if self.molecule.frozen_atoms is not None:
-            frozen_atoms = [self.molecule.frozen_atoms[i] for i in indices]
-
-        return Molecule(
-            symbols=[self.molecule.chemical_symbols[i] for i in indices],
-            positions=self.molecule.positions[indices],
-            charge=self.molecule.charge,
-            multiplicity=self.molecule.multiplicity,
-            frozen_atoms=frozen_atoms,
-        )
-
-    @staticmethod
-    def _get_max_bonding_capacity(element: str) -> int:
-        """Return RDKit's default maximum valence for an element."""
-        periodic_table = Chem.GetPeriodicTable()
-        atomic_number = periodic_table.GetAtomicNumber(element)
-        default_valence = periodic_table.GetDefaultValence(atomic_number)
-        if isinstance(default_valence, tuple):
-            return max(default_valence)
-        return default_valence
-
-
-class SkeletonPreprocessor(BasePreprocessor):
-    """Prepare a skeleton for one or more simultaneous attachments.
-
-    When ``skeleton_indices`` are supplied, a removable branch may not contain
-    a skeleton-core atom. If several non-skeleton branches are available at a
-    saturated site, exactly one is selected deterministically.
-
-    Parameters
-    ----------
-    molecule : Molecule
-        Original skeleton molecule.
-    link_indices : list[int]
-        One or more 1-based attachment atom indices.
-    skeleton_indices : list[int] or None
-        1-based indices defining the skeleton core.
-    """
-
-    def __init__(
-        self,
-        molecule: Molecule,
-        link_indices: list[int],
-        skeleton_indices: list[int] | None = None,
-    ):
-        super().__init__(molecule, link_indices)
-        self.skeleton_indices = (
-            None
-            if skeleton_indices is None
-            else [index - 1 for index in skeleton_indices]
-        )
-        self._validate_skeleton_indices()
-
-    def _validate_skeleton_indices(self) -> None:
-        """Validate skeleton-core indices and their attachment membership."""
-        if self.skeleton_indices is None:
-            return
-
-        atom_count = len(self.molecule)
-        invalid = [
-            index + 1
-            for index in self.skeleton_indices
-            if index < 0 or index >= atom_count
-        ]
-        if invalid:
-            raise ValueError(
-                f"Skeleton indices {invalid} are out of bounds for a molecule "
-                f"with {atom_count} atoms."
-            )
-
-        skeleton_set = set(self.skeleton_indices)
-        missing_links = [
-            index + 1
-            for index in self.link_indices
-            if index not in skeleton_set
-        ]
-        if missing_links:
-            raise ValueError(
-                f"Skeleton link indices {missing_links} must be included in "
-                "skeleton_indices."
-            )
-
-    def _select_removal_branch(
-        self, graph: nx.Graph, link_index: int
-    ) -> list[int]:
-        """Select one branch that contains no skeleton-core atom."""
-        if self.skeleton_indices is None:
-            return super()._select_removal_branch(graph, link_index)
-
-        candidates = self._find_non_skeleton_branches(graph, link_index)
-        if not candidates:
-            raise ValueError(
-                f"Skeleton link atom at index {link_index + 1} is saturated, "
-                "but no removable non-skeleton branch was found."
-            )
-
-        selected = min(
-            candidates,
-            key=lambda branch: self._branch_sort_key(
-                graph, link_index, branch
-            ),
-        )
-        if len(candidates) > 1:
-            logger.debug(
-                "Found %s removable branches at skeleton link index %s; "
-                "selected atom indices %s.",
-                len(candidates),
-                link_index + 1,
-                [index + 1 for index in selected],
-            )
-        return selected
-
-    def _find_non_skeleton_branches(
-        self, graph: nx.Graph, link_index: int
-    ) -> list[list[int]]:
-        """Return branches containing no skeleton-core atom."""
-        skeleton_set = set(self.skeleton_indices or [])
-        branches: list[list[int]] = []
-        for neighbor in sorted(graph.neighbors(link_index)):
-            graph_copy = graph.copy()
-            graph_copy.remove_edge(link_index, neighbor)
-            branch = sorted(nx.node_connected_component(graph_copy, neighbor))
-            if link_index not in branch and not skeleton_set.intersection(
-                branch
+            if [a.GetSymbol() for a in rd_mol.GetAtoms()] != list(
+                molecule.chemical_symbols
             ):
-                branches.append(branch)
-        return branches
+                raise ValueError(
+                    "SDF atom order does not match loaded coordinates."
+                )
+            graph = nx.Graph()
+            graph.add_nodes_from(range(len(molecule)))
+            for atom in rd_mol.GetAtoms():
+                graph.nodes[atom.GetIdx()][
+                    "formal_charge"
+                ] = atom.GetFormalCharge()
+            for bond in rd_mol.GetBonds():
+                graph.add_edge(
+                    bond.GetBeginAtomIdx(),
+                    bond.GetEndAtomIdx(),
+                    bond_order=bond.GetBondTypeAsDouble(),
+                )
+        elif file_path and str(file_path).lower().endswith(".xyz"):
+            graph = _infer_xyz_graph(molecule)
+        else:
+            graph = molecule.to_graph().copy()
+        graph.graph["original_bonds"] = bond_table(graph)
+        seen = set()
+        for override in overrides:
+            atoms = override["atoms"]
+            if (
+                len(atoms) != 2
+                or any(
+                    type(i) is not int or not 1 <= i <= len(molecule)
+                    for i in atoms
+                )
+                or atoms[0] == atoms[1]
+            ):
+                raise ValueError(f"Invalid override atoms {atoms}.")
+            a, b = sorted(i - 1 for i in atoms)
+            if (a, b) in seen:
+                raise ValueError(f"Duplicate override for bond {atoms}.")
+            seen.add((a, b))
+            if not graph.has_edge(a, b):
+                raise ValueError(
+                    f"Override atoms {atoms} are not bonded; overrides cannot create bonds."
+                )
+            bond_order_units(override["order"])
+            graph[a][b]["bond_order"] = override["order"]
+        for _, _, data in graph.edges(data=True):
+            order = float(data.get("bond_order", 1))
+            bond_order_units(order)
+            data["bond_order"] = order
+        return cls(molecule, graph)
 
-    @staticmethod
-    def _collect_branch(
-        graph: nx.Graph, start: int, excluded: int
-    ) -> list[int]:
-        """Collect a branch without traversing through its attachment atom."""
-        visited: set[int] = set()
-        stack = [start]
-        while stack:
-            atom_index = stack.pop()
-            if atom_index in visited or atom_index == excluded:
-                continue
-            visited.add(atom_index)
-            stack.extend(
-                neighbor
-                for neighbor in graph.neighbors(atom_index)
-                if neighbor not in visited and neighbor != excluded
-            )
-        return sorted(visited)
+    def to_rdkit(self):
+        """Construct directly from the retained graph, including explicit H."""
+        editable = Chem.RWMol()
+        for i, symbol in enumerate(self.molecule.chemical_symbols):
+            atom = Chem.Atom(symbol)
+            atom.SetNoImplicit(True)
+            atom.SetFormalCharge(self.graph.nodes[i].get("formal_charge", 0))
+            editable.AddAtom(atom)
+        for a, b, data in self.graph.edges(data=True):
+            editable.AddBond(int(a), int(b), BOND_TYPES[data["bond_order"]])
+        mol = editable.GetMol()
+        conf = Chem.Conformer(len(self.molecule))
+        for i, xyz in enumerate(self.molecule.positions):
+            conf.SetAtomPosition(i, tuple(float(x) for x in xyz))
+        mol.AddConformer(conf)
+        mol.UpdatePropertyCache(strict=False)
+        Chem.AssignStereochemistryFrom3D(mol, conf.GetId())
+        Chem.AssignAtomChiralTagsFromStructure(mol, conf.GetId())
+        Chem.FindPotentialStereoBonds(mol, cleanIt=True)
+        return mol
 
 
-class SubstituentPreprocessor(BasePreprocessor):
-    """Prepare one substituent using the shared one-site preprocessing path."""
+@dataclass(frozen=True)
+class Attachment:
+    fragment: MolecularFragment
+    skeleton_link_index: int
+    substituent_link_index: int
+    bond_order: int
 
-    def __init__(
-        self,
-        molecule: Molecule,
-        link_index: int,
-        remove_branch_start: int | None = None,
-        skip_cleanup: bool = False,
-        label: str = "unnamed",
-    ):
-        self.label = label
-        self.remove_branch_start = remove_branch_start
-        self.skip_cleanup = skip_cleanup
-        super().__init__(molecule, [link_index])
-        context = f"Substituent '{label}' (link atom {link_index})"
-        if skip_cleanup and remove_branch_start is not None:
+
+def validate_analyzer_inputs(skeleton, attachments):
+    """Validate explicit fragment and attachment inputs without inferring bonds."""
+    if not isinstance(skeleton, MolecularFragment):
+        raise TypeError("Skeleton must be a MolecularFragment.")
+    if not isinstance(attachments, list):
+        raise TypeError("Attachments must be a list of Attachment objects.")
+    for item in attachments:
+        if not isinstance(item, Attachment):
+            raise TypeError("Each attachment must be an Attachment object.")
+        if not isinstance(item.fragment, MolecularFragment):
+            raise TypeError("Attachment fragment must be a MolecularFragment.")
+        if type(item.bond_order) not in (
+            int,
+            float,
+        ) or item.bond_order not in (1, 2, 3):
+            raise ValueError("Attachment bond order must be 1, 2, or 3.")
+        for index, size in (
+            (item.skeleton_link_index, len(skeleton.molecule)),
+            (item.substituent_link_index, len(item.fragment.molecule)),
+        ):
+            if type(index) is not int or not 1 <= index <= size:
+                raise ValueError(
+                    f"Invalid attachment index {index} for {size} atoms."
+                )
+    return skeleton, attachments
+
+
+def assembly_graph(skeleton, attachments):
+    graph = skeleton.graph.copy()
+    offset = len(skeleton.molecule)
+    for item in attachments:
+        graph = nx.compose(
+            graph,
+            nx.relabel_nodes(
+                item.fragment.graph,
+                {i: i + offset for i in item.fragment.graph},
+            ),
+        )
+        graph.add_edge(
+            item.skeleton_link_index - 1,
+            offset + item.substituent_link_index - 1,
+            bond_order=item.bond_order,
+        )
+        offset += len(item.fragment.molecule)
+    return graph
+
+
+def bond_table(graph):
+    return sorted(
+        (int(min(a, b)) + 1, int(max(a, b)) + 1, float(d.get("bond_order", 1)))
+        for a, b, d in graph.edges(data=True)
+    )
+
+
+@dataclass(frozen=True)
+class Branch:
+    start: int
+    atoms: frozenset
+    units: int
+    rank: tuple
+
+
+@dataclass(frozen=True)
+class CleanupPlan:
+    link_index: int
+    starts: tuple
+    removed_atoms: tuple
+    initial_units: int
+    added_units: int
+    target_units: int
+    removed_units: int
+
+    def describe(self):
+        return dict(
+            link_index=self.link_index,
+            starts=self.starts,
+            removed_atoms=self.removed_atoms,
+            initial=self.initial_units / 2,
+            added=self.added_units / 2,
+            target=self.target_units / 2,
+            removed=self.removed_units / 2,
+        )
+
+
+class CleanupPlanner:
+    """Validate manual branches once and cache exact deterministic subsets."""
+
+    def __init__(self, fragment, links, skeleton_indices=None):
+        self.fragment = fragment
+        self.graph = fragment.graph
+        self.links = {link["index"]: link for link in links}
+        if not self.links or len(self.links) != len(links):
+            raise ValueError("Link indices must be nonempty and unique.")
+        all_indices = set(range(1, len(fragment.molecule) + 1))
+        protected = set(skeleton_indices or ())
+        if not set(self.links) <= all_indices or not protected <= all_indices:
+            raise ValueError("Link or skeleton indices out of bounds.")
+        if protected and not set(self.links) <= protected:
+            raise ValueError("skeleton_indices must contain all link indices.")
+        self.protected = protected | set(self.links)
+        self.candidates = {}
+        self.cache = {}
+        for index, config in self.links.items():
+            mandatory = config.get("remove_branch_starts", [])
+            preferred = config.get("preferred_remove_branch_starts", [])
+            if mandatory and preferred:
+                raise ValueError("Removal lists are mutually exclusive.")
+            if config.get("skip_cleanup") and (mandatory or preferred):
+                raise ValueError(
+                    f"Link {index}: skip_cleanup conflicts with removal lists {mandatory or preferred}."
+                )
+            for starts in (mandatory, preferred):
+                if len(starts) != len(set(starts)):
+                    raise ValueError(f"Link {index}: duplicate branch starts.")
+                branches = [self._branch(index, start) for start in starts]
+                occupied = set()
+                for branch in branches:
+                    if occupied.intersection(branch.atoms):
+                        raise ValueError(
+                            f"Link {index}: overlapping manual candidates."
+                        )
+                    occupied.update(branch.atoms)
+            candidates = []
+            for neighbor in self.graph.neighbors(index - 1):
+                try:
+                    candidates.append(self._branch(index, int(neighbor) + 1))
+                except ValueError:
+                    continue
+            self.candidates[index] = sorted(candidates, key=lambda b: b.rank)
+
+    def _branch(self, index, start):
+        prefix = f"Link {index}, branch start {start}"
+        if (
+            type(start) is not int
+            or start == index
+            or start - 1 not in self.graph
+        ):
+            raise ValueError(f"{prefix}: invalid branch start.")
+        if not self.graph.has_edge(index - 1, start - 1):
+            raise ValueError(f"{prefix}: atoms are not bonded.")
+        graph = self.graph.copy()
+        graph.remove_edge(index - 1, start - 1)
+        component = {
+            int(i) + 1 for i in nx.node_connected_component(graph, start - 1)
+        }
+        if index in component:
             raise ValueError(
-                f"{context}: skip_cleanup conflicts with remove_branch_start "
-                f"{remove_branch_start}."
+                f"{prefix}: cannot separate branch (ring/alternative path)."
             )
-        if remove_branch_start is not None and (
-            type(remove_branch_start) is not int
-            or not 1 <= remove_branch_start <= len(molecule)
-            or remove_branch_start == link_index
+        if component & self.protected:
+            raise ValueError(
+                f"{prefix}: branch contains protected skeleton or other link atoms {sorted(component & self.protected)}."
+            )
+        z = Chem.GetPeriodicTable().GetAtomicNumber(
+            self.fragment.molecule.chemical_symbols[start - 1]
+        )
+        units = bond_order_units(
+            float(self.graph[index - 1][start - 1].get("bond_order", 1))
+        )
+        return Branch(
+            start, frozenset(component), units, (len(component), z, start)
+        )
+
+    def plan(self, index, added_order):
+        if (
+            type(added_order) not in (int, float)
+            or added_order < 0
+            or not float(added_order).is_integer()
         ):
             raise ValueError(
-                f"{context}: invalid remove_branch_start {remove_branch_start}; "
-                "must be an original 1-based atom index different from the link atom."
+                "Total attachment bond order must be a nonnegative integer."
             )
+        added = int(added_order * 2)
+        key = (index, added)
+        if key not in self.cache:
+            try:
+                self.cache[key] = self._plan(index, added)
+            except InfeasibleCleanup as exc:
+                self.cache[key] = str(exc)
+        result = self.cache[key]
+        if isinstance(result, str):
+            raise InfeasibleCleanup(result)
+        return result
 
-    def run(self) -> tuple[Molecule, dict[int, int]]:
-        if self.skip_cleanup:
-            return self.molecule.copy(), {
-                i: i for i in range(1, len(self.molecule) + 1)
-            }
-        try:
-            return super().run()
-        except ValueError as exc:
-            raise ValueError(f"Substituent '{self.label}': {exc}") from exc
+    def target_units(self, index):
+        target = self.links[index].get("target_bond_order_sum")
+        if target is None:
+            symbol = self.fragment.molecule.chemical_symbols[index - 1]
+            target = Chem.GetPeriodicTable().GetDefaultValence(symbol)
+            if target < 0:
+                raise ValueError(
+                    f"Link {index}: no RDKit default valence; specify a skeleton target or use a prepared substituent with skip_cleanup."
+                )
+        return bond_order_units(target, target=True)
 
-    def _has_available_bonding_position(self, graph, link_index):
-        if self.remove_branch_start is not None:
-            return False
-        return super()._has_available_bonding_position(graph, link_index)
-
-    def _select_removal_branch(self, graph, link_index):
-        if self.remove_branch_start is None:
-            return super()._select_removal_branch(graph, link_index)
-        start = self.remove_branch_start - 1
-        context = (
-            f"link atom {link_index + 1}, remove_branch_start {start + 1}"
+    def _plan(self, index, added):
+        config = self.links[index]
+        initial = sum(
+            bond_order_units(float(d.get("bond_order", 1)))
+            for _, _, d in self.graph.edges(index - 1, data=True)
         )
-        if not graph.has_edge(link_index, start):
-            raise ValueError(f"{context}: atoms are not bonded.")
-        graph_copy = graph.copy()
-        graph_copy.remove_edge(link_index, start)
-        branch = nx.node_connected_component(graph_copy, start)
-        if link_index in branch:
-            raise ValueError(
-                f"{context}: cutting this bond cannot separate the branch "
-                "because an alternative path connects it to the link atom."
+        target = self.target_units(index)
+        required = initial + added - target
+        prefix = f"Link {index}: initial {initial / 2} + added {added / 2} - target {target / 2} requires removal {required / 2}"
+        if required < 0:
+            raise InfeasibleCleanup(
+                prefix + "; deleting cannot fill a deficit."
             )
-        return sorted(branch)
+        if config.get("skip_cleanup"):
+            if required:
+                raise InfeasibleCleanup(
+                    prefix + "; skip_cleanup preserves all atoms."
+                )
+            return CleanupPlan(index, (), (), initial, added, target, 0)
+        candidates = self.candidates[index]
+        must = set(config.get("remove_branch_starts", ()))
+        mandatory = [b for b in candidates if b.start in must]
+        remainder = required - sum(b.units for b in mandatory)
+        if remainder < 0:
+            raise InfeasibleCleanup(
+                prefix + "; mandatory branches release too much."
+            )
+        occupied = frozenset().union(*(b.atoms for b in mandatory))
+        preferred = set(config.get("preferred_remove_branch_starts", ()))
+        optional = sorted(
+            (b for b in candidates if b.start not in must),
+            key=lambda b: (b.start not in preferred, b.rank),
+        )
+        suffix = [0] * (len(optional) + 1)
+        for i in range(len(optional) - 1, -1, -1):
+            suffix[i] = suffix[i + 1] + optional[i].units
+
+        @lru_cache(None)
+        def choose(i, remaining, used):
+            if remaining == 0:
+                return ()
+            if i == len(optional) or remaining < 0 or remaining > suffix[i]:
+                return None
+            branch = optional[i]
+            if not used.intersection(branch.atoms):
+                tail = choose(
+                    i + 1, remaining - branch.units, used | branch.atoms
+                )
+                if tail is not None:
+                    return (branch,) + tail
+            return choose(i + 1, remaining, used)
+
+        selected = choose(0, remainder, occupied)
+        if selected is None:
+            raise InfeasibleCleanup(prefix + "; no exact legal branch subset.")
+        selected = mandatory + list(selected)
+        removed = sorted(set().union(*(b.atoms for b in selected)))
+        return CleanupPlan(
+            index,
+            tuple(b.start for b in selected),
+            tuple(removed),
+            initial,
+            added,
+            target,
+            required,
+        )
+
+
+def execute_cleanup(fragment, plans, protected_links=()):
+    """Apply a set of plans once; return the remapped explicit fragment."""
+    removed = set()
+    for plan in plans:
+        atoms = set(plan.removed_atoms)
+        if removed & atoms:
+            raise InfeasibleCleanup(
+                f"Removal plans overlap at atoms {sorted(removed & atoms)}."
+            )
+        if atoms & set(protected_links):
+            raise InfeasibleCleanup("Removal plan deletes another link atom.")
+        removed.update(atoms)
+    keep = [i for i in range(len(fragment.molecule)) if i + 1 not in removed]
+    if not keep:
+        raise InfeasibleCleanup("Cleanup would remove all atoms.")
+    mapping = {old + 1: new + 1 for new, old in enumerate(keep)}
+    mol = fragment.molecule
+    processed = Molecule(
+        symbols=[mol.chemical_symbols[i] for i in keep],
+        positions=mol.positions[keep],
+        charge=mol.charge,
+        multiplicity=mol.multiplicity,
+        frozen_atoms=(
+            None
+            if mol.frozen_atoms is None
+            else [mol.frozen_atoms[i] for i in keep]
+        ),
+    )
+    graph = nx.relabel_nodes(
+        fragment.graph.subgraph(keep).copy(),
+        {i: mapping[i + 1] - 1 for i in keep},
+    )
+    return MolecularFragment(processed, graph), mapping

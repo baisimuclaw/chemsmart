@@ -39,6 +39,12 @@ from scipy.spatial.transform import Rotation
 from scipy.special import logsumexp
 
 from chemsmart.io.molecules.structure import Molecule
+from chemsmart.jobs.iterate.iterate import (
+    Attachment,
+    MolecularFragment,
+    assembly_graph,
+    validate_analyzer_inputs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -597,6 +603,7 @@ class JointLagrangeOptimizer:
         config: Optional[JointLagrangeConfig] = None,
         covalent_radii: Optional[dict[str, float]] = None,
         vdw_radii: Optional[dict[str, float]] = None,
+        bond_distances: Optional[list[float]] = None,
     ):
         self.config = config or JointLagrangeConfig()
         self.config.validate()
@@ -647,6 +654,14 @@ class JointLagrangeOptimizer:
             + self.skeleton_covalent[self.skeleton_link_indices[k]]
             for k in range(self.k_substituents)
         ]
+        if bond_distances is not None:
+            if len(bond_distances) != self.k_substituents or any(
+                not np.isfinite(d) or d <= 0 for d in bond_distances
+            ):
+                raise ValueError(
+                    "One positive finite bond distance is required per attachment."
+                )
+            self.bond_distances = list(bond_distances)
         self.minimum_squared_sub_skeleton = [
             (
                 (self.substituent_vdw[k][:, None] + self.skeleton_vdw[None, :])
@@ -2045,6 +2060,7 @@ def optimize_joint_lagrange(
     config: Optional[JointLagrangeConfig] = None,
     covalent_radii: Optional[dict[str, float]] = None,
     vdw_radii: Optional[dict[str, float]] = None,
+    bond_distances: Optional[list[float]] = None,
 ) -> JointLagrangeResult:
     """Construct a ``JointLagrangeOptimizer`` and run it immediately.
 
@@ -2062,6 +2078,7 @@ def optimize_joint_lagrange(
         config=config,
         covalent_radii=covalent_radii,
         vdw_radii=vdw_radii,
+        bond_distances=bond_distances,
     )
     return optimizer.optimize()
 
@@ -2103,33 +2120,62 @@ class IterateJointLagrangeAnalyzer:
 
     def __init__(
         self,
-        skeleton: Molecule,
-        substituents: list[tuple[Molecule, int, int]],
+        skeleton: MolecularFragment,
+        substituents: list[Attachment],
         options: Optional[dict[str, object]] = None,
     ):
         """
         Parameters
         ----------
-        skeleton : Molecule
-            Preprocessed skeleton molecule shared by every attachment.
-        substituents : list of (Molecule, int, int)
-            One ``(substituent, skeleton_link_index, substituent_link_index)``
-            tuple per attachment, where ``substituent`` is a preprocessed
-            :class:`Molecule` and both link indices are 1-based. A single
-            attachment is simply a list holding one tuple; the whole list is
-            optimized jointly.
+        skeleton : MolecularFragment
+            Cleaned skeleton and retained bond graph shared by every attachment.
+        substituents : list[Attachment]
+            Explicit fragment graphs, mapped 1-based links, and bond orders.
         options : dict of str to bool or int, optional
-            Resolved Lagrange options (see the ``lagrange_multipliers`` entry
+            Resolved Lagrange options (see the ``jlgo`` entry
             in the algorithm registry). Only the nine keys in
             :attr:`_CONFIG_OPTION_KEYS` are consumed; anything absent keeps the
             Version 2 default.
         """
-        self.skeleton = skeleton
-        # Keep the received (Molecule, 1-based skeleton link, 1-based
-        # substituent link) tuples verbatim; the 1-based -> 0-based conversion
-        # happens exactly once inside run().
-        self.substituents = list(substituents)
+        self.skeleton_fragment, self.attachments = validate_analyzer_inputs(
+            skeleton, substituents
+        )
+        self.skeleton = self.skeleton_fragment.molecule
+        self.substituents = [
+            (
+                a.fragment.molecule,
+                a.skeleton_link_index,
+                a.substituent_link_index,
+            )
+            for a in self.attachments
+        ]
+        self.combined_graph = assembly_graph(
+            self.skeleton_fragment, self.attachments
+        )
         self.options = dict(options or {})
+
+    def _attachment_distances(self):
+        """Order-aware geometric estimate, not a chemical validity criterion.
+
+        Single bonds retain the calibrated covalent-radius sum. Double/triple
+        bonds use 0.90/0.85 of that distance; the optimizer enforces these
+        individual distances even for repeated skeleton link atoms.
+        """
+        factors = {1: 1.0, 2: 0.90, 3: 0.85}
+        return [
+            (
+                COVALENT_RADII[
+                    self.skeleton.chemical_symbols[a.skeleton_link_index - 1]
+                ]
+                + COVALENT_RADII[
+                    a.fragment.molecule.chemical_symbols[
+                        a.substituent_link_index - 1
+                    ]
+                ]
+            )
+            * factors[a.bond_order]
+            for a in self.attachments
+        ]
 
     def _build_config(self) -> JointLagrangeConfig:
         """Map the exposed Lagrange options onto a ``JointLagrangeConfig``.
@@ -2213,6 +2259,7 @@ class IterateJointLagrangeAnalyzer:
             skeleton_link_indices=skeleton_link_indices,
             substituent_link_indices=substituent_link_indices,
             config=self._build_config(),
+            bond_distances=self._attachment_distances(),
         )
 
         logger.debug(

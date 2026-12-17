@@ -8,19 +8,25 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
-from itertools import product
+from itertools import combinations_with_replacement
 from multiprocessing.connection import Connection, wait
 from typing import TYPE_CHECKING, Optional
 
 from chemsmart.io.molecules.structure import Molecule
 from chemsmart.jobs.iterate.iterate import (
-    SkeletonPreprocessor,
-    SubstituentPreprocessor,
+    Attachment,
+    CleanupPlanner,
+    InfeasibleCleanup,
+    MolecularFragment,
+    assembly_graph,
+    bond_table,
+    execute_cleanup,
 )
 from chemsmart.jobs.iterate.output import IterateOutputWriter
 from chemsmart.jobs.iterate.report import (
     ERROR_CODE_INTERNAL,
     ERROR_CODE_INTERRUPTED,
+    ERROR_CODE_PLANNING,
     STAGE_ALGORITHM,
     STAGE_PREPROCESSING,
     STAGE_WRITE,
@@ -156,13 +162,16 @@ class IterateMoleculePool:
         Pool of unique skeleton molecules.
     substituents : list[Molecule]
         Pool of unique substituent molecules.
-    substituent_cleanup : dict[int, dict]
-        Cleanup options keyed by substituent pool index, shared with workers.
+    substituent_plans : dict
+        Exact internal cleanup plans keyed by substituent pool index.
     """
 
     skeletons: list[Molecule] = field(default_factory=list)
     substituents: list[Molecule] = field(default_factory=list)
-    substituent_cleanup: dict[int, dict] = field(default_factory=dict)
+    skeleton_fragments: list = field(default_factory=list)
+    substituent_fragments: list = field(default_factory=list)
+    substituent_plans: dict = field(default_factory=dict)
+    rejections: list = field(default_factory=list)
 
 
 @dataclass
@@ -189,6 +198,7 @@ class IterateAssignment:
     substituent_label: str
     substituent_link_index: int  # 1-based
     skeleton_link_index: int  # 1-based, on original skeleton
+    attachment_bond_order: int = 1
 
 
 @dataclass
@@ -201,8 +211,8 @@ class IterateCombination:
 
     Each combination has one or more assignments — attaching a substituent
     at a link position. Multi-assignment combinations can come from one
-    slot/group with several positions, or from global-mode expansion across
-    multiple explicit slots.
+    group with several positions, or from global-mode expansion across
+    multiple groups.
 
     Attributes
     ----------
@@ -211,8 +221,8 @@ class IterateCombination:
     skeleton_label : str
         Human-readable label for the skeleton.
     skeleton_indices : list[int] or None
-        1-based atom indices defining the skeleton core. None means all
-        atoms are skeleton atoms.
+        1-based protected core atom indices. None means no extra core
+        protection beyond the configured attachment atoms.
     assignments : list[IterateAssignment]
         One or more assignments for the skeleton sites occupied by this
         combination.
@@ -229,6 +239,9 @@ class IterateCombination:
         default_factory=resolve_algorithm_config
     )
 
+    cleanup_plans: tuple = ()
+    label_suffix: str = ""
+
     @property
     def label(self) -> str:
         """Generate a unique label for this combination.
@@ -241,13 +254,13 @@ class IterateCombination:
         parts = [self.skeleton_label]
         for a in sorted(self.assignments, key=lambda x: x.skeleton_link_index):
             parts.append(f"{a.skeleton_link_index}{a.substituent_label}")
-        return "_".join(parts)
+        return "_".join(parts) + self.label_suffix
 
 
 def build_analyzer(
     algorithm_config: IterateAlgorithmConfig,
-    skeleton: Molecule,
-    substituents: list,
+    skeleton: MolecularFragment,
+    substituents: list[Attachment],
 ):
     """Build the analyzer for a combination's algorithm via the registry.
 
@@ -261,11 +274,10 @@ def build_analyzer(
     ----------
     algorithm_config : IterateAlgorithmConfig
         Resolved algorithm configuration (canonical name + validated options).
-    skeleton : Molecule
-        Batch-preprocessed skeleton shared by every attachment.
-    substituents : list of tuple
-        One ``(substituent, skeleton_link_index, substituent_link_index)``
-        tuple per attachment (1-based link indices).
+    skeleton : MolecularFragment
+        Batch-preprocessed skeleton coordinates and retained explicit graph.
+    substituents : list[Attachment]
+        Each attachment carries a fragment, mapped 1-based links and bond order.
 
     Returns
     -------
@@ -311,47 +323,53 @@ def _run_combination_task(
     label = combination.label
     start = time.perf_counter()
     stage = STAGE_PREPROCESSING
+    details = {}
 
     try:
-        # Copy skeleton from pool.
-        skeleton = pool.skeletons[combination.skeleton_idx].copy()
-
-        # Batch preprocess: remove old groups at every link position in one
-        # pass so the atom indices remap only once.
-        all_link_indices = [
+        skeleton_fragment = pool.skeleton_fragments[combination.skeleton_idx]
+        all_link_indices = {
             a.skeleton_link_index for a in combination.assignments
-        ]
-        skeleton_preprocessor = SkeletonPreprocessor(
-            molecule=skeleton,
-            link_indices=all_link_indices,
-            skeleton_indices=combination.skeleton_indices,
+        }
+        processed_skeleton, index_map = execute_cleanup(
+            skeleton_fragment, combination.cleanup_plans, all_link_indices
         )
-        processed_skeleton, index_map = skeleton_preprocessor.run()
-
-        # Preprocess every substituent, mapping each link index onto the
-        # preprocessed skeleton. Descending link_index keeps the attachment
-        # order deterministic.
         substituents = []
+        sub_details = []
         for assignment in sorted(
             combination.assignments,
             key=lambda a: a.skeleton_link_index,
             reverse=True,
         ):
-            substituent = pool.substituents[assignment.substituent_idx].copy()
-            sub_prep = SubstituentPreprocessor(
-                molecule=substituent,
-                link_index=assignment.substituent_link_index,
-                label=assignment.substituent_label,
-                **pool.substituent_cleanup.get(assignment.substituent_idx, {}),
+            sub_idx = assignment.substituent_idx
+            sub_plan = pool.substituent_plans[sub_idx]
+            processed_sub, sub_index_map = execute_cleanup(
+                pool.substituent_fragments[sub_idx],
+                sub_plan,
+                [assignment.substituent_link_index],
             )
-            processed_sub, sub_index_map = sub_prep.run()
             substituents.append(
-                (
+                Attachment(
                     processed_sub,
                     index_map[assignment.skeleton_link_index],
                     sub_index_map[assignment.substituent_link_index],
+                    assignment.attachment_bond_order,
                 )
             )
+            sub_details.append(
+                dict(
+                    label=assignment.substituent_label,
+                    index_map=sub_index_map,
+                    plans=[p.describe() for p in sub_plan],
+                )
+            )
+        planned_graph = assembly_graph(processed_skeleton, substituents)
+        details = dict(
+            attachment_count=len(substituents),
+            skeleton_index_map=index_map,
+            skeleton_plans=[p.describe() for p in combination.cleanup_plans],
+            substituents=sub_details,
+            bonds=bond_table(planned_graph),
+        )
 
         # Build the combined structure in a single run.
         stage = STAGE_ALGORITHM
@@ -359,6 +377,11 @@ def _run_combination_task(
             combination.algorithm_config, processed_skeleton, substituents
         )
         result = analyzer.run()
+        if result is not None and hasattr(analyzer, "combined_graph"):
+            if bond_table(analyzer.combined_graph) != details["bonds"]:
+                raise ValueError(
+                    "Analyzer topology differs from the worker plan."
+                )
         duration = time.perf_counter() - start
 
         if result is None:
@@ -371,6 +394,7 @@ def _run_combination_task(
                 failure_stage=STAGE_ALGORITHM,
                 error_type="NoSolution",
                 error_message="Algorithm produced no structure.",
+                topology=details,
             )
 
         logger.debug(f"Generated molecule for {label}")
@@ -380,6 +404,7 @@ def _run_combination_task(
             execution_status=STATUS_SUCCESS,
             molecule=result,
             duration_seconds=duration,
+            topology=details,
         )
 
     except Exception as e:
@@ -394,6 +419,7 @@ def _run_combination_task(
             failure_stage=stage,
             error_type=type(e).__name__,
             error_message=str(e),
+            topology=details,
         )
 
 
@@ -526,7 +552,7 @@ class IterateJobRunner(JobRunner):
 
     Iterate jobs run purely in Python to generate molecular structures
     by attaching substituents to skeletons. Supports single and
-    multi-position substitution via a unified slot-based pipeline.
+    multi-position substitution via the per-atom planning pipeline.
 
     All combinations share a single IterateMoleculePool; molecules are
     copied only at worker dispatch time.
@@ -994,23 +1020,27 @@ class IterateJobRunner(JobRunner):
             # S2 Check: Validate indices against atom count
             num_atoms = molecule.num_atoms
 
-            # Validate link_index
-            link_indices = mol_config.get("link_index")
-            if link_indices is not None and not isinstance(link_indices, list):
-                if isinstance(link_indices, int):
-                    link_indices = [link_indices]
+            # Entry adapters have normalized index shapes before molecule loading.
+            link_field = (
+                "link_indices" if mol_type == "skeleton" else "link_index"
+            )
+            link_indices = (
+                [link["index"] for link in mol_config["link_indices"]]
+                if mol_type == "skeleton"
+                else mol_config["link_index"]
+            )
 
             if link_indices:
                 invalid_links = [i for i in link_indices if i > num_atoms]
                 if invalid_links:
                     logger.error(
-                        f"{mol_type.capitalize()} '{label}': link_index "
+                        f"{mol_type.capitalize()} '{label}': {link_field} "
                         f"{invalid_links} out of bounds. Molecule has "
                         f"{num_atoms} atoms."
                     )
                     _record(
                         "IndexError",
-                        f"link_index {invalid_links} out of bounds "
+                        f"{link_field} {invalid_links} out of bounds "
                         f"(molecule has {num_atoms} atoms).",
                     )
                     return None, label
@@ -1018,12 +1048,6 @@ class IterateJobRunner(JobRunner):
             # Validate skeleton_indices (only for skeletons)
             if mol_type == "skeleton":
                 skel_indices = mol_config.get("skeleton_indices")
-                if skel_indices is not None and not isinstance(
-                    skel_indices, list
-                ):
-                    if isinstance(skel_indices, int):
-                        skel_indices = [skel_indices]
-
                 if skel_indices:
                     invalid_skels = [i for i in skel_indices if i > num_atoms]
                     if invalid_skels:
@@ -1054,12 +1078,11 @@ class IterateJobRunner(JobRunner):
     ) -> tuple[IterateMoleculePool, list[IterateCombination], list, int]:
         """Generate all combinations from job settings.
 
-        Unified path for all skeletons. Skeletons without explicit slots
-        are converted to one virtual slot containing all link_index sites,
-        with one implicit group number assigned from the global contiguous
-        sequence.
+        Each normalized per-atom link enumerates
+        unordered substituent multisets and obtains a cached exact cleanup
+        plan for its total added bond order before worker dispatch.
 
-        combination_mode controls how multi-group slots are processed:
+        combination_mode controls how multi-group links are processed:
         - 'independent': each group generates combinations independently,
           results are merged (union).
         - 'global': all groups merge position options first, then a single
@@ -1077,196 +1100,227 @@ class IterateJobRunner(JobRunner):
             input-error records, and the total attachment-site count.
         """
         pool = IterateMoleculePool()
-        combinations: list[IterateCombination] = []
-        input_errors: list = []
+        combinations = []
+        input_errors = []
         attachment_site_count = 0
-
         skeleton_list = job.settings.skeleton_list or []
         substituent_list = job.settings.substituent_list or []
         algorithm_config = job.settings.algorithm_config
-        combination_mode = job.settings.combination_mode
-        max_substituted_sites = job.settings.max_substituted_sites
+        maximum = job.settings.max_substituted_sites
 
-        # --- Load substituents into pool ---
-        valid_substituents: list[tuple[int, str, dict]] = []
-        # group_number -> [(pool_idx, label, link_idx)]
-        sub_by_group: dict[int, list[tuple[int, str, int]]] = {}
+        def input_error(kind, config, error):
+            input_errors.append(
+                dict(
+                    type=kind,
+                    label=config.get("label"),
+                    raw_path=config.get("file_path_raw"),
+                    resolved_path=config.get("file_path"),
+                    error_type=type(error).__name__,
+                    error_message=str(error),
+                )
+            )
 
-        for sub_idx, sub_config in enumerate(substituent_list):
+        sub_configs = {}
+        for n, config in enumerate(substituent_list):
             mol, label = self._load_molecule(
-                sub_config, "substituent", sub_idx, input_errors
+                config, "substituent", n, input_errors
             )
             if mol is None:
                 continue
-
-            sub_link_index = sub_config.get("link_index")
-            if not sub_link_index:
-                logger.warning(
-                    f"Substituent '{label}' has no link_index, skipping."
+            try:
+                fragment = MolecularFragment.from_molecule(
+                    mol,
+                    config.get("bond_order_overrides", ()),
+                    config.get("file_path"),
                 )
+                index = config["link_index"][0]
+                planner = CleanupPlanner(fragment, [dict(config, index=index)])
+                plans = (
+                    ()
+                    if config.get("skip_cleanup")
+                    else (
+                        planner.plan(
+                            index, config.get("attachment_bond_order", 1)
+                        ),
+                    )
+                )
+            except InfeasibleCleanup as exc:
+                pool.rejections.append(f"Substituent '{label}': {exc}")
                 continue
-
+            except ValueError as exc:
+                input_error("substituent", config, exc)
+                continue
             pool_idx = len(pool.substituents)
             pool.substituents.append(mol)
-            pool.substituent_cleanup[pool_idx] = {
-                "remove_branch_start": sub_config.get("remove_branch_start"),
-                "skip_cleanup": sub_config.get("skip_cleanup", False),
-            }
-            valid_substituents.append((pool_idx, label, sub_config))
+            pool.substituent_fragments.append(fragment)
+            pool.substituent_plans[pool_idx] = plans
+            sub_configs[pool_idx] = dict(config, label=label)
 
-            sub_link_idx = sub_link_index[0]
-
-            # Index by group
-            groups = sub_config.get("groups")
-            if groups:
-                for g in groups:
-                    if g not in sub_by_group:
-                        sub_by_group[g] = []
-                    sub_by_group[g].append((pool_idx, label, sub_link_idx))
-
-        # --- Compute global group map for all skeletons ---
-        # Every skeleton participates: no-slots → 1 implicit group,
-        # slots → N groups.
-        implicit_group_map: dict[int, int] = {}  # skel_idx -> group
-        _next_group = 1
-        for _i, _sc in enumerate(skeleton_list):
-            if _sc.get("slots"):
-                _next_group += len(_sc["slots"])
-            else:
-                implicit_group_map[_i] = _next_group
-                _next_group += 1
-        total_groups = _next_group - 1
-
-        # For substituents without 'groups' (e.g. from TOML), assign to
-        # all groups so they are available everywhere.
-        for sp_idx, sp_label, sp_config in valid_substituents:
-            if not sp_config.get("groups"):
-                sub_link_idx = sp_config.get("link_index")[0]
-                for g in range(1, total_groups + 1):
-                    if g not in sub_by_group:
-                        sub_by_group[g] = []
-                    sub_by_group[g].append((sp_idx, sp_label, sub_link_idx))
-
-        # --- Load skeletons and generate combinations ---
-        for skel_idx, skel_config in enumerate(skeleton_list):
-            skel_mol, skel_label = self._load_molecule(
-                skel_config, "skeleton", skel_idx, input_errors
+        for n, config in enumerate(skeleton_list):
+            mol, label = self._load_molecule(
+                config, "skeleton", n, input_errors
             )
-            if skel_mol is None:
+            if mol is None:
                 continue
-
-            skel_pool_idx = len(pool.skeletons)
-            pool.skeletons.append(skel_mol)
-            skeleton_indices = skel_config.get("skeleton_indices")
-
-            # Count attachment sites for this loaded skeleton.
-            _slots = skel_config.get("slots")
-            if _slots:
-                attachment_site_count += len(
-                    {
-                        link_idx
-                        for slot in _slots
-                        for link_idx in slot["link_indices"]
-                    }
+            try:
+                fragment = MolecularFragment.from_molecule(
+                    mol,
+                    config.get("bond_order_overrides", ()),
+                    config.get("file_path"),
                 )
-            else:
-                attachment_site_count += len(
-                    skel_config.get("link_index") or []
+                links = config["link_indices"]
+                planner = CleanupPlanner(
+                    fragment, links, config.get("skeleton_indices")
                 )
-
-            slots = skel_config.get("slots")
-
-            if slots:
-                # --- Slots mode ---
-                if combination_mode == "global":
-                    # Merge all slots into one position_options, single product
-                    position_options = self._build_position_options(
-                        skel_label, slots, sub_by_group
+                for link in links:
+                    planner.target_units(link["index"])
+            except ValueError as exc:
+                input_error("skeleton", config, exc)
+                continue
+            pool_idx = len(pool.skeletons)
+            pool.skeletons.append(mol)
+            pool.skeleton_fragments.append(fragment)
+            attachment_site_count += len(links)
+            groups = sorted({g for link in links for g in link["groups"]})
+            group_runs = (
+                [set(groups)]
+                if job.settings.combination_mode == "global"
+                else [{g} for g in groups]
+            )
+            for active_groups in group_runs:
+                site_choices = []
+                for link in sorted(links, key=lambda x: x["index"]):
+                    allowed_groups = set(link["groups"]) & active_groups
+                    eligible = [
+                        i
+                        for i, sub in sub_configs.items()
+                        if allowed_groups & set(sub["groups"])
+                    ]
+                    choices = [((), None)]
+                    limit = (
+                        min(link.get("max_attachments", 1), maximum)
+                        if maximum is not None
+                        else link.get("max_attachments", 1)
                     )
-                    self._expand_position_options(
-                        skel_pool_idx,
-                        skel_label,
-                        skeleton_indices,
-                        position_options,
-                        algorithm_config,
-                        combinations,
-                        max_substituted_sites,
-                    )
-                else:
-                    # independent: each slot group independently, union results
-                    for slot in slots:
-                        position_options = self._build_position_options(
-                            skel_label, [slot], sub_by_group
+                    # Retained internal orders are nonnegative, so incoming
+                    # order alone cannot exceed the target. Prune huge maxima
+                    # without enumerating provably impossible multisets.
+                    if eligible:
+                        minimum = min(
+                            sub_configs[i].get("attachment_bond_order", 1)
+                            for i in eligible
                         )
-                        self._expand_position_options(
-                            skel_pool_idx,
-                            skel_label,
-                            skeleton_indices,
-                            position_options,
-                            algorithm_config,
-                            combinations,
-                            max_substituted_sites,
+                        bound = planner.target_units(link["index"]) // (
+                            2 * minimum
                         )
-            else:
-                # --- No explicit slots: one virtual slot with one implicit group ---
-                skel_link_indices = skel_config.get("link_index")
-                if not skel_link_indices:
-                    logger.warning(
-                        f"Skeleton '{skel_label}' has no link_index "
-                        f"or slots, skipping."
-                    )
-                    continue
+                        if limit > bound:
+                            pool.rejections.append(
+                                f"Skeleton '{label}', link {link['index']}: more than {bound} attachments exceed the target bond-order sum."
+                            )
+                            limit = bound
+                    for count in range(1, limit + 1):
+                        for selection in combinations_with_replacement(
+                            eligible, count
+                        ):
+                            added = sum(
+                                sub_configs[i].get("attachment_bond_order", 1)
+                                for i in selection
+                            )
+                            try:
+                                plan = planner.plan(link["index"], added)
+                            except InfeasibleCleanup as exc:
+                                reason = f"Skeleton '{label}': {exc}"
+                                if reason not in pool.rejections:
+                                    pool.rejections.append(reason)
+                                continue
+                            assignments = tuple(
+                                IterateAssignment(
+                                    i,
+                                    sub_configs[i]["label"],
+                                    sub_configs[i]["link_index"][0],
+                                    link["index"],
+                                    sub_configs[i].get(
+                                        "attachment_bond_order", 1
+                                    ),
+                                )
+                                for i in selection
+                            )
+                            choices.append((assignments, plan))
+                    site_choices.append(choices)
 
-                assigned_group = implicit_group_map[skel_idx]
-                subs_for_group = sub_by_group.get(assigned_group, [])
-                if not subs_for_group:
-                    logger.warning(
-                        f"Skeleton '{skel_label}' "
-                        f"(implicit group {assigned_group}): "
-                        f"no substituents assigned to this group, "
-                        f"skipping."
-                    )
-                    continue
-                virtual_sub_by_group: dict[int, list[tuple[int, str, int]]] = {
-                    assigned_group: subs_for_group
-                }
-                virtual_slot = {
-                    "group": assigned_group,
-                    "link_indices": skel_link_indices,
-                }
-                position_options = self._build_position_options(
-                    skel_label,
-                    [virtual_slot],
-                    virtual_sub_by_group,
-                )
-                self._expand_position_options(
-                    skel_pool_idx,
-                    skel_label,
-                    skeleton_indices,
-                    position_options,
-                    algorithm_config,
-                    combinations,
-                    max_substituted_sites,
-                )
+                def expand(position, assignments, plans):
+                    if position == len(site_choices):
+                        if not assignments:
+                            return
+                        try:
+                            # Cross-site overlap/protection is checked before dispatch.
+                            removed = set()
+                            for plan in plans:
+                                if removed.intersection(plan.removed_atoms):
+                                    raise InfeasibleCleanup(
+                                        "Removal plans overlap across link atoms."
+                                    )
+                                if set(plan.removed_atoms).intersection(
+                                    planner.links
+                                ):
+                                    raise InfeasibleCleanup(
+                                        "Removal deletes another attachment atom."
+                                    )
+                                removed.update(plan.removed_atoms)
+                        except InfeasibleCleanup as exc:
+                            pool.rejections.append(
+                                f"Skeleton '{label}': {exc}"
+                            )
+                            return
+                        combinations.append(
+                            IterateCombination(
+                                pool_idx,
+                                label,
+                                config.get("skeleton_indices"),
+                                list(assignments),
+                                algorithm_config,
+                                tuple(plans),
+                            )
+                        )
+                        return
+                    for selected, plan in site_choices[position]:
+                        if (
+                            maximum is None
+                            or len(assignments) + len(selected) <= maximum
+                        ):
+                            expand(
+                                position + 1,
+                                assignments + selected,
+                                plans + ((plan,) if plan else ()),
+                            )
 
+                expand(0, (), ())
         combinations = self._dedupe_combinations(combinations)
+        # Human labels stay short in ordinary cases. Resolve ambiguous composed
+        # names with a digest of the complete identity, never overwrite output.
+        import hashlib
+        from collections import Counter
 
-        # Guard: different combinations must not share a display label, so
-        # results are not silently overwritten and separate-output files never
-        # collide.
-        seen_labels: dict[str, tuple] = {}
+        counts = Counter(combo.label for combo in combinations)
+        reserved_labels = set(counts)
         for combo in combinations:
-            signature = self._combination_signature(combo)
-            if (
-                combo.label in seen_labels
-                and seen_labels[combo.label] != signature
-            ):
-                raise ValueError(
-                    f"Duplicate combination label '{combo.label}'. This "
-                    f"usually means duplicate skeleton/substituent labels."
+            if counts[combo.label] > 1:
+                combo.label_suffix = (
+                    "_"
+                    + hashlib.sha256(
+                        repr(self._combination_signature(combo)).encode()
+                    ).hexdigest()[:16]
                 )
-            seen_labels[combo.label] = signature
-
+                suffix = combo.label_suffix
+                serial = 1
+                while combo.label in reserved_labels:
+                    serial += 1
+                    combo.label_suffix = f"{suffix}_{serial}"
+                reserved_labels.add(combo.label)
+        if not combinations:
+            pool.rejections.append(
+                "No feasible nonempty combinations; inspect input errors and bond-budget rejections."
+            )
         return pool, combinations, input_errors, attachment_site_count
 
     @staticmethod
@@ -1276,12 +1330,16 @@ class IterateJobRunner(JobRunner):
             combo.skeleton_label,
             tuple(combo.skeleton_indices or ()),
             tuple(
+                (p.link_index, p.removed_atoms) for p in combo.cleanup_plans
+            ),
+            tuple(
                 sorted(
                     (
                         assignment.skeleton_link_index,
                         assignment.substituent_idx,
                         assignment.substituent_label,
                         assignment.substituent_link_index,
+                        assignment.attachment_bond_order,
                     )
                     for assignment in combo.assignments
                 )
@@ -1301,162 +1359,6 @@ class IterateJobRunner(JobRunner):
             seen.add(signature)
             deduped.append(combo)
         return deduped
-
-    def _build_position_options(
-        self,
-        skel_label: str,
-        slots: list[dict],
-        sub_by_group: dict[int, list[tuple[int, str, int]]],
-    ) -> dict[int, list[IterateAssignment]]:
-        """Build per-position candidate lists from slots and groups.
-
-        Parameters
-        ----------
-        skel_label : str
-            Skeleton label (for logging).
-        slots : list[dict]
-            Slot definitions with 'group' and 'link_indices'.
-        sub_by_group : dict
-            Group number -> list of (pool_idx, label, link_idx).
-
-        Returns
-        -------
-        dict[int, list[IterateAssignment]]
-            Mapping from skeleton link_index to list of candidate
-            IterateAssignment objects.
-        """
-        position_options: dict[int, list[IterateAssignment]] = {}
-
-        for slot in slots:
-            group = slot["group"]
-            link_indices = slot["link_indices"]
-
-            subs_for_group = sub_by_group.get(group, [])
-            if not subs_for_group:
-                logger.warning(
-                    f"Skeleton '{skel_label}': no substituents "
-                    f"for group {group}, skipping slot."
-                )
-                continue
-
-            for sub_pool_idx, sub_label, sub_link_idx in subs_for_group:
-                for link_idx in link_indices:
-                    if link_idx not in position_options:
-                        position_options[link_idx] = []
-                    # Deduplicate: same substituent at same position
-                    is_dup = any(
-                        e.substituent_idx == sub_pool_idx
-                        and e.substituent_link_index == sub_link_idx
-                        for e in position_options[link_idx]
-                    )
-                    if not is_dup:
-                        position_options[link_idx].append(
-                            IterateAssignment(
-                                substituent_idx=sub_pool_idx,
-                                substituent_label=sub_label,
-                                substituent_link_index=sub_link_idx,
-                                skeleton_link_index=link_idx,
-                            )
-                        )
-
-        return position_options
-
-    def _expand_position_options(
-        self,
-        skel_pool_idx: int,
-        skel_label: str,
-        skeleton_indices: Optional[list[int]],
-        position_options: dict[int, list[IterateAssignment]],
-        algorithm_config: IterateAlgorithmConfig,
-        combinations: list[IterateCombination],
-        max_substituted_sites: Optional[int] = None,
-    ) -> None:
-        """Take the Cartesian product of position options and create combinations.
-
-        Parameters
-        ----------
-        skel_pool_idx : int
-            Index of this skeleton in the pool.
-        skel_label : str
-            Skeleton label.
-        skeleton_indices : list[int] or None
-            Skeleton core indices.
-        position_options : dict[int, list[IterateAssignment]]
-            Per-position candidate lists.
-        algorithm_config : IterateAlgorithmConfig
-            Resolved algorithm configuration for the generated combinations.
-        combinations : list[IterateCombination]
-            Output list to append to.
-        max_substituted_sites : int or None, optional
-            Maximum non-empty assignments per combination. ``None`` means
-            unlimited and preserves the historical Cartesian-product path.
-        """
-        if not position_options:
-            logger.warning(
-                f"Skeleton '{skel_label}': no valid position options."
-            )
-            return
-
-        # For each position: [None (don't fill), candidate1, candidate2, ...]
-        sorted_positions = sorted(position_options.keys())
-        per_position_choices = []
-        for pos in sorted_positions:
-            per_position_choices.append([None] + position_options[pos])
-
-        if max_substituted_sites is not None and max_substituted_sites < len(
-            sorted_positions
-        ):
-            assignment_lists = self._bounded_assignment_products(
-                per_position_choices,
-                max_substituted_sites,
-            )
-        else:
-            assignment_lists = (
-                [a for a in combo if a is not None]
-                for combo in product(*per_position_choices)
-            )
-
-        # Cartesian product across all positions
-        for assignments in assignment_lists:
-            if not assignments:
-                continue  # skip the all-empty case
-
-            combination = IterateCombination(
-                skeleton_idx=skel_pool_idx,
-                skeleton_label=skel_label,
-                skeleton_indices=skeleton_indices,
-                assignments=list(assignments),
-                algorithm_config=algorithm_config,
-            )
-            combinations.append(combination)
-            logger.debug(f"Created combination: {combination.label}")
-
-    @staticmethod
-    def _bounded_assignment_products(
-        per_position_choices: list[list[Optional[IterateAssignment]]],
-        max_substituted_sites: int,
-    ):
-        """Yield assignment lists without exploring over-limit branches."""
-        assignments: list[IterateAssignment] = []
-
-        def visit(position_index: int, occupied_count: int):
-            if position_index == len(per_position_choices):
-                if assignments:
-                    yield list(assignments)
-                return
-
-            for choice in per_position_choices[position_index]:
-                if choice is None:
-                    yield from visit(position_index + 1, occupied_count)
-                elif occupied_count < max_substituted_sites:
-                    assignments.append(choice)
-                    yield from visit(
-                        position_index + 1,
-                        occupied_count + 1,
-                    )
-                    assignments.pop()
-
-        yield from visit(0, 0)
 
     def run(
         self,
@@ -1519,6 +1421,9 @@ class IterateJobRunner(JobRunner):
             finished_at = datetime.now()
             duration = time.perf_counter() - start_perf
             stats = summarize_results(results, len(input_errors))
+            if not combinations:
+                stats["error_codes"].append(ERROR_CODE_PLANNING)
+                stats["exit_code"] = 1
 
             report = self._build_report(
                 job=job,
@@ -1662,6 +1567,22 @@ class IterateJobRunner(JobRunner):
             skeleton_entries=list(settings.skeleton_list or []),
             substituent_entries=list(settings.substituent_list or []),
             input_errors=input_errors,
+            generation_rejections=pool.rejections,
+            input_bonds=[
+                dict(
+                    kind=kind,
+                    index=i + 1,
+                    original=fragment.graph.graph.get("original_bonds"),
+                    corrected=bond_table(fragment.graph),
+                )
+                for kind, fragments in [
+                    ("skeleton", pool.skeleton_fragments),
+                    ("substituent", pool.substituent_fragments),
+                ]
+                for i, fragment in enumerate(fragments)
+            ],
+            extra_error_codes=[] if combinations else [ERROR_CODE_PLANNING],
+            exit_code_override=None if combinations else 1,
             algorithm_name=settings.algorithm_config.name,
             algorithm_options=dict(settings.algorithm_config.options),
             combination_mode=settings.combination_mode,

@@ -37,6 +37,7 @@ STAGE_WRITE = "WRITE"
 # problem contributes an error code, and a run terminates normally only when
 # no code applies. Combination-level statuses (SUCCESS / FAILED / TIMED OUT /
 # WRITE FAILED) above are unaffected.
+ERROR_CODE_PLANNING = "ITR-PLAN-001"
 ERROR_CODE_INPUT = "ITR-INPUT-001"
 ERROR_CODE_EXEC = "ITR-EXEC-001"
 ERROR_CODE_TIMEOUT = "ITR-TIMEOUT-001"
@@ -45,6 +46,7 @@ ERROR_CODE_INTERNAL = "ITR-INTERNAL-001"
 ERROR_CODE_INTERRUPTED = "ITR-INTERRUPTED-001"
 
 ERROR_CODE_DESCRIPTIONS = {
+    ERROR_CODE_PLANNING: "No feasible nonempty combinations",
     ERROR_CODE_INPUT: "Input file load or preprocessing error",
     ERROR_CODE_EXEC: "Combination execution failure",
     ERROR_CODE_TIMEOUT: "Combination execution timeout",
@@ -95,6 +97,7 @@ class CombinationResult:
     error_message: Optional[str] = None
     output_path: Optional[str] = None
     structure_index: Optional[int] = None
+    topology: dict = field(default_factory=dict)
 
 
 def summarize_results(results: list, input_error_count: int = 0) -> dict:
@@ -177,6 +180,8 @@ class IterateReport:
     skeleton_entries: list = field(default_factory=list)
     substituent_entries: list = field(default_factory=list)
     input_errors: list = field(default_factory=list)
+    generation_rejections: list = field(default_factory=list)
+    input_bonds: list = field(default_factory=list)
 
     algorithm_name: str = ""
     algorithm_options: dict = field(default_factory=dict)
@@ -295,6 +300,21 @@ class IterateReport:
                 f"{_format_list(entry.get('groups'))}",
                 "",
             ]
+        for kind, entries in [
+            ("Skeleton", self.skeleton_entries),
+            ("Substituent", self.substituent_entries),
+        ]:
+            for entry in entries:
+                options = {
+                    k: v
+                    for k, v in entry.items()
+                    if k not in ("file_path", "file_path_raw", "label")
+                }
+                lines.append(
+                    f" {kind} {entry.get('label')} configuration: {options}"
+                )
+        for bonds in self.input_bonds:
+            lines.append(f" Explicit input graph: {bonds}")
         return lines
 
     def _render_input_errors(self) -> list:
@@ -350,6 +370,13 @@ class IterateReport:
         ]
         for label, count in self.per_skeleton_counts:
             lines.append(f"   {label:<32}  {count}")
+        if self.generation_rejections:
+            lines.append(
+                "\n Bond-budget rejections (not embedding/optimization failures):"
+            )
+            lines.extend(
+                f"   {reason}" for reason in self.generation_rejections
+            )
         return lines
 
     def _render_execution(self) -> list:
@@ -368,6 +395,16 @@ class IterateReport:
                 f"   {r.combination_number:>3}  "
                 f"{r.execution_status:<12}  {dur:>8}  {r.label}"
             )
+        for result in self.results:
+            if result.topology:
+                lines.append(f"\n   Plan executed for {result.label}:")
+                lines.extend(
+                    f"     {key}: {value}"
+                    for key, value in result.topology.items()
+                )
+        lines.append(
+            "\n Bond tables use 1-based output indices; XYZ does not store these bonds."
+        )
         return lines
 
     def _render_failed(self) -> list:
@@ -556,14 +593,10 @@ def _format_list(value) -> str:
 
 
 def _format_sites(entry: dict) -> str:
-    slots = entry.get("slots")
-    if slots:
-        parts = [
-            f"group {s['group']}: [{_format_list(s['link_indices'])}]"
-            for s in slots
-        ]
-        return "; ".join(parts)
-    return _format_list(entry.get("link_index"))
+    return "; ".join(
+        f"index {link['index']}: groups {link['groups']}"
+        for link in entry["link_indices"]
+    )
 
 
 def _format_max_substituted_sites(value: Optional[int]) -> str:

@@ -4,15 +4,11 @@ import copy
 import logging
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, List, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Protocol
 
 if TYPE_CHECKING:
     from chemsmart.io.molecules.structure import Molecule
-
-    # One substituent attachment as passed to an analyzer builder:
-    # (substituent, skeleton_link_index, substituent_link_index), with
-    # 1-based link indices.
-    SubstituentAssignment = Tuple[Molecule, int, int]
+    from chemsmart.jobs.iterate.iterate import Attachment, MolecularFragment
 
     class AnalyzerProtocol(Protocol):
         """Structural type implemented by every iterate analyzer.
@@ -26,7 +22,7 @@ if TYPE_CHECKING:
     # An analyzer builder turns a resolved options dict plus the skeleton and
     # its substituent assignments into a ready-to-run analyzer.
     AnalyzerBuilder = Callable[
-        [dict, Molecule, List[SubstituentAssignment]], AnalyzerProtocol
+        [dict, MolecularFragment, List[Attachment]], AnalyzerProtocol
     ]
 
 logger = logging.getLogger(__name__)
@@ -34,7 +30,7 @@ logger = logging.getLogger(__name__)
 # Default algorithm used when neither YAML nor CLI specify one.
 DEFAULT_ALGORITHM_NAME = "etkdg"
 
-# Valid slot-combination strategies for IterateJobSettings.
+# Valid group-combination strategies for IterateJobSettings.
 _VALID_COMBINATION_MODES = ("independent", "global")
 
 
@@ -66,9 +62,6 @@ class AlgorithmSpec:
     ----------
     canonical_name : str
         Canonical (normalized) name of the algorithm.
-    aliases : tuple[str, ...]
-        Accepted aliases (including the canonical name) used to look up
-        the spec. Matching is case-insensitive.
     default_options : dict
         Mapping of option name to default value. Also defines the set of
         options that are valid for the algorithm.
@@ -78,15 +71,14 @@ class AlgorithmSpec:
     analyzer_builder : AnalyzerBuilder
         Factory ``builder(options, skeleton, substituents)`` returning the
         analyzer for a combination, where ``substituents`` is a list of
-        ``(substituent, skeleton_link, substituent_link)`` tuples (1-based
-        link indices). The analyzer joins the skeleton and every substituent
+        ``Attachment`` records with explicit fragment graphs, bond orders
+        and 1-based link indices. The analyzer joins the skeleton and every substituent
         (one or more) into one molecule and produces the combined structure
         in a single ``run()``. Required: every registered algorithm must
         provide a builder (there are no placeholder algorithms).
     """
 
     canonical_name: str
-    aliases: tuple
     default_options: dict
     analyzer_builder: AnalyzerBuilder
     option_validators: dict = field(default_factory=dict)
@@ -109,15 +101,6 @@ class AlgorithmSpec:
             raise ValueError(
                 f"AlgorithmSpec '{self.canonical_name}': analyzer_builder is "
                 f"required."
-            )
-        # The canonical name must be one of its own aliases so lookups by
-        # canonical name always resolve.
-        if self.canonical_name.lower() not in {
-            alias.lower() for alias in self.aliases
-        }:
-            raise ValueError(
-                f"AlgorithmSpec '{self.canonical_name}': canonical name must "
-                f"be included in its aliases {self.aliases}."
             )
         # Every default option must have a validator so no option can be set
         # without a defined validation policy.
@@ -196,7 +179,7 @@ def _validate_force_field(value) -> None:
 # --- Analyzer builders (lazy import to keep this module lightweight) ------
 
 
-def _build_lagrange_analyzer(
+def _build_jlgo_analyzer(
     options,
     skeleton,
     substituents,
@@ -228,33 +211,15 @@ def _build_etkdg_analyzer(
     )
 
 
-def _build_alias_map(specs):
-    """Build the lowercased alias -> spec map, rejecting inconsistencies.
-
-    Raises
-    ------
-    ValueError
-        If two specs share a canonical name, or if the same alias is
-        declared by more than one spec.
-    """
-    alias_map = {}
-    seen_canonical = set()
+def _build_algorithm_map(specs):
+    """Index specs by their canonical names, rejecting duplicate registrations."""
+    by_name = {}
     for spec in specs:
-        canonical = spec.canonical_name.lower()
-        if canonical in seen_canonical:
-            raise ValueError(
-                f"Duplicate canonical algorithm name: '{spec.canonical_name}'."
-            )
-        seen_canonical.add(canonical)
-        for alias in spec.aliases:
-            key = alias.lower()
-            if key in alias_map:
-                raise ValueError(
-                    f"Duplicate algorithm alias '{alias}' (already registered "
-                    f"by '{alias_map[key].canonical_name}')."
-                )
-            alias_map[key] = spec
-    return alias_map
+        name = spec.canonical_name.lower()
+        if name in by_name:
+            raise ValueError(f"Duplicate canonical algorithm name: '{name}'.")
+        by_name[name] = spec
+    return by_name
 
 
 # Registry of supported algorithms. Adding a new algorithm requires
@@ -264,7 +229,6 @@ def _build_alias_map(specs):
 _ALGORITHM_SPECS = (
     AlgorithmSpec(
         canonical_name="jlgo",
-        aliases=("jlgo", "lagrange", "lagrange_multipliers"),
         default_options={
             # Adaptive sampling first runs a fixed coarse stage; the six
             # full-stage sampling/pruning parameters (n_link_sphere,
@@ -301,11 +265,10 @@ _ALGORITHM_SPECS = (
             "max_starts": _validate_positive_int,
             "slsqp_maxiter": _validate_positive_int,
         },
-        analyzer_builder=_build_lagrange_analyzer,
+        analyzer_builder=_build_jlgo_analyzer,
     ),
     AlgorithmSpec(
         canonical_name="etkdg",
-        aliases=("etkdg",),
         default_options={
             # Embedding mode: local (default) fixes the skeleton atoms and
             # only regenerates the substituent; global re-embeds every atom.
@@ -337,8 +300,8 @@ _ALGORITHM_SPECS = (
     ),
 )
 
-# Lowercased alias -> AlgorithmSpec.
-_ALGORITHM_BY_ALIAS = _build_alias_map(_ALGORITHM_SPECS)
+# Lowercased canonical name -> AlgorithmSpec.
+_ALGORITHM_BY_NAME = _build_algorithm_map(_ALGORITHM_SPECS)
 
 
 def available_algorithm_names() -> list:
@@ -347,12 +310,12 @@ def available_algorithm_names() -> list:
 
 
 def get_algorithm_spec(name: str) -> AlgorithmSpec:
-    """Look up an :class:`AlgorithmSpec` by canonical name or alias.
+    """Look up an :class:`AlgorithmSpec` by canonical name.
 
     Parameters
     ----------
     name : str
-        Algorithm name or alias (case-insensitive).
+        Algorithm name (case-insensitive).
 
     Returns
     -------
@@ -366,7 +329,7 @@ def get_algorithm_spec(name: str) -> AlgorithmSpec:
     """
     if name is None:
         raise ValueError("Algorithm name cannot be None.")
-    spec = _ALGORITHM_BY_ALIAS.get(str(name).strip().lower())
+    spec = _ALGORITHM_BY_NAME.get(str(name).strip().lower())
     if spec is None:
         raise ValueError(
             f"Unknown algorithm '{name}'. "
@@ -376,9 +339,9 @@ def get_algorithm_spec(name: str) -> AlgorithmSpec:
 
 
 def normalize_algorithm_name(name: str) -> str:
-    """Normalize an algorithm name/alias to its canonical form.
+    """Normalize an algorithm name to its canonical form.
 
-    E.g. ``lagrange_multipliers`` -> ``jlgo``, ``etkdg`` -> ``etkdg``.
+    Accept the canonical names ``jlgo`` and ``etkdg`` (case insensitive).
     """
     return get_algorithm_spec(name).canonical_name
 
@@ -389,7 +352,7 @@ def validate_algorithm_options(name: str, options: dict) -> dict:
     Parameters
     ----------
     name : str
-        Algorithm name or alias.
+        Algorithm name.
     options : dict
         Options to validate.
 
@@ -516,7 +479,7 @@ class IterateJobSettings:
             with its default options). This is the single source of truth for
             the algorithm and its parameters.
         combination_mode : str, optional
-            Combination strategy for skeleton slots.
+            Combination strategy for skeleton links.
             'independent' (default): each group generates combinations
             independently, results are merged.
             'global': all groups merge into one pool of position

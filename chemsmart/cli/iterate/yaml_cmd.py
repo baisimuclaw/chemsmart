@@ -166,9 +166,9 @@ def yaml_cmd(
     via an algorithm subcommand (``jlgo``, ``etkdg``). When both are
     given, the CLI takes precedence.
 
-    All skeletons participate in global contiguous group numbering;
-    skeletons with link_index occupy one implicit group each, while
-    skeletons with slots occupy one group per slot.
+    Each skeleton declares per-atom link_indices with explicit groups.
+    Distinct group IDs are contiguous from 1 across the configuration;
+    multiple atoms may share a group and one atom may belong to several.
 
     Examples:
 

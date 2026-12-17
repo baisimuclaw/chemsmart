@@ -28,7 +28,7 @@ def iterate(ctx, **kwargs):
 
     \b
     chemsmart run iterate yaml  -f config.yaml   YAML configuration file
-    chemsmart run iterate direct -skf core.xyz -skg [1] ...   Direct entries
+    chemsmart run iterate direct --help   Direct entries and link configuration
     """
     ctx.ensure_object(dict)
 
